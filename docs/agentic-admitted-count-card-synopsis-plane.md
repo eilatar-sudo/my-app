@@ -206,6 +206,13 @@ status change, a same-tenant `created_at` touch, a same-tenant
 `opened_by` edit, a same-tenant `session_id` rekey, and a same-tenant
 insert still commit. Projection still adds one consumed unit on the
 session account. `opened_by` is not read by project or publish.
+Reviewed 2026-11-29 without a version bump. `accs_lock_tenant_day`
+raises `TENANT SCOPE REJECTED` before it takes the advisory lock when
+the account disagrees with `app.account_id`. The check is the session
+setting. It does not read a session, a profile, a card, or a board. A
+missing account is the same error. A same-tenant card insert,
+projection, and publish still take that lock. A same-tenant direct
+call still waits on the session account's own day.
 
 ## 1. Why this plane, before how
 
@@ -431,7 +438,14 @@ same-tenant status change, a same-tenant `created_at` touch, a
 same-tenant `opened_by` edit, a same-tenant `session_id` rekey, and a
 same-tenant insert still commit. Projection still adds one consumed
 unit on the session account. `opened_by` is not read by project or
-publish. The ledger is insert-only. A `COMPLETE`
+publish. Reviewed 2026-11-29 without a version bump.
+`accs_lock_tenant_day` raises `TENANT SCOPE REJECTED` before it takes
+the advisory lock when the account disagrees with `app.account_id`.
+The check is the session setting. It does not read a session, a
+profile, a card, or a board. A missing account is the same error. A
+same-tenant card insert, projection, and publish still take that
+lock. A same-tenant direct call still waits on the session account's
+own day. The ledger is insert-only. A `COMPLETE`
 synopsis rejects later cards for that tenant-day with
 `SYNOPSIS ALREADY SEALED`. The next day is a new key.
 
@@ -1235,6 +1249,7 @@ RETURNS VOID
 LANGUAGE plpgsql
 AS $$
 BEGIN
+  PERFORM accs_require_tenant(p_account_id);
   PERFORM pg_advisory_xact_lock(
     hashtext('accs-day'),
     hashtext(p_account_id::TEXT || '|' || p_utc_day::TEXT)
@@ -2537,9 +2552,13 @@ A following statement cannot insert, update, delete, or truncate that
 chain. An audit insert whose account disagrees with the session is
 `TENANT SCOPE REJECTED` before that flag is checked and before the
 trigger locks or reads the other account's tip. The tenant-day
-lock key is one account and one day. Board reads do not take it, and
-another account's day uses another key. Writers of that tenant-day
-wait so a `COMPLETE` tally cannot tear. That wait is the consistency
+lock key is one account and one day. `accs_lock_tenant_day` compares
+that account with `app.account_id` before it takes the lock. A direct
+call for another account, including an account that has no rows, is
+`TENANT SCOPE REJECTED`. The check does not read a session, a profile,
+a card, or a board. Board reads do not take the lock, and another
+account's own session still waits on its own key. Writers of that
+tenant-day wait so a `COMPLETE` tally cannot tear. That wait is the consistency
 side of the trade. The consistency choice is closed-day stability.
 `COMPLETE` does not move. Callers that still expect cards leave the
 synopsis in `AWAITING_PROJECTION`. That is a fresher answer withheld on purpose,
@@ -2681,7 +2700,11 @@ neighbor's board query.
 - Tenant-day lock: `accs_lock_tenant_day` serializes card insert,
   projection, and publish for one `(account_id, utc_day)`. It uses the
   two-integer advisory namespace, so the audit chain keeps the
-  one-integer lock. Another account waits on its own key.
+  one-integer lock. The function compares the account with
+  `app.account_id` before the lock. A mismatch, including a missing
+  account, is `TENANT SCOPE REJECTED`. It does not read a session, a
+  profile, a card, or a board. Another account's own session waits on
+  its own key. A same-tenant direct call still waits on that key.
 
 ## 15. Performance check for boards with 1M+ rows
 
@@ -2703,7 +2726,8 @@ pays one index update per insert, then one point read that refuses the
 day. Neighbor board queries do not share that fold. Indexes in this
 schema lead with `account_id`. The session tenant check compares
 `account_id` with `app.account_id`. `TRUNCATE` is refused before any
-row is removed. It does not read
+row is removed. `accs_lock_tenant_day` does that same comparison
+before the advisory lock. It does not read
 `agent_accs_session`, a profile, a card, or a board, so it cannot
 become a full scan of a 1M-row board.
 
@@ -2802,6 +2826,7 @@ digest still matches, including `published_at` and the copied
 | Session update whose old or new account disagrees with the session, including a budget rewrite, a status change, a created_at touch, or a key change | `TENANT SCOPE REJECTED` |
 | Session delete whose account disagrees with the session | `TENANT SCOPE REJECTED` |
 | Session truncate | `TENANT SCOPE REJECTED` |
+| Tenant-day lock whose account disagrees with the session | `TENANT SCOPE REJECTED` |
 | Evidence principal rewritten | `EVIDENCE IMMUTABLE` |
 | Evidence insert whose account disagrees with the session | `TENANT SCOPE REJECTED` |
 | Evidence update whose old or new account disagrees with the session | `TENANT SCOPE REJECTED` |
@@ -2989,6 +3014,12 @@ lookup.
   delete still removes the row. `TRUNCATE` is `TENANT SCOPE REJECTED`
   before any row is removed. The statement names no account. Projection
   still adds one consumed unit on the session account.
+- `accs_lock_tenant_day` for another account is `TENANT SCOPE REJECTED`
+  before the advisory lock. A missing account is the same error. The
+  check does not read a session, a profile, a card, or a board. A
+  same-tenant card insert, projection, and publish still take that
+  lock. A same-tenant direct call still waits on the session account's
+  own day.
 - An evidence principal cannot be rewritten. Editing the evidence
   digest does not move that principal.
 - An evidence insert for another account is `TENANT SCOPE REJECTED`
@@ -3178,6 +3209,12 @@ status change, a same-tenant `created_at` touch, a same-tenant
 `opened_by` edit, a same-tenant `session_id` rekey, and a same-tenant
 insert still commit. Projection still adds one consumed unit on the
 session account.
+Reviewed 2026-11-29: `accs_lock_tenant_day` raises `TENANT SCOPE
+REJECTED` before it takes the advisory lock when the account disagrees
+with `app.account_id`. A missing account is the same error. The
+neighbor's own card insert, projection, and publish still take that
+account's day lock. A same-tenant direct call still waits on the
+session account's own day.
 This contract does
 not add a table, a GraphQL field, or a plane to answer it. The engine
 remains deterministic, tenant scoped, and unwilling to scan a 1M-row
