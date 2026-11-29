@@ -1534,9 +1534,17 @@ try {
   const cardSealAt = lockByName.protect_agent_accs_sealed_card.indexOf(
     "SYNOPSIS ALREADY SEALED",
   );
+  const lockTenantAt = lockByName.accs_lock_tenant_day.indexOf(
+    "accs_require_tenant",
+  );
+  const lockAcquireAt = lockByName.accs_lock_tenant_day.indexOf(
+    "pg_advisory_xact_lock",
+  );
   assert(
     lockByName.accs_lock_tenant_day.includes("hashtext('accs-day')") &&
-      lockByName.accs_lock_tenant_day.includes("pg_advisory_xact_lock") &&
+      lockTenantAt !== -1 &&
+      lockAcquireAt !== -1 &&
+      lockTenantAt < lockAcquireAt &&
       publishLockAt !== -1 &&
       publishReadAt !== -1 &&
       publishLockAt < publishReadAt &&
@@ -4483,6 +4491,50 @@ try {
       neighbor: truncatedNeighbor.rows[0],
       sameTenant: sameTenantAfterTruncate.rows[0],
     })}`,
+  );
+
+  await expectRejection(
+    "SELECT accs_lock_tenant_day(202, DATE '2026-12-01')",
+    "TENANT SCOPE REJECTED",
+  );
+  await expectRejection(
+    "SELECT accs_lock_tenant_day(303, DATE '2026-11-29')",
+    "TENANT SCOPE REJECTED",
+  );
+  await database.exec("SELECT accs_lock_tenant_day(101, DATE '2026-10-26')");
+  await database.exec(`
+    CREATE ROLE accs_day_lock NOLOGIN;
+    GRANT USAGE ON SCHEMA public TO accs_day_lock;
+  `);
+  await database.exec("SET ROLE accs_day_lock");
+  try {
+    await database.exec("SELECT set_config('app.account_id', '101', false);");
+    await expectRejection(
+      "SELECT accs_lock_tenant_day(202, DATE '2026-12-01')",
+      "TENANT SCOPE REJECTED",
+    );
+    await expectRejection(
+      "SELECT accs_lock_tenant_day(303, DATE '2026-11-29')",
+      "TENANT SCOPE REJECTED",
+    );
+  } finally {
+    await database.exec("RESET ROLE");
+    await database.exec("SELECT set_config('app.account_id', '101', false);");
+  }
+  const neighborDayAfterLock = await database.query(`
+    SELECT status::text AS status, budget_project_units, consumed_project_units,
+           opened_by
+    FROM agent_accs_session
+    WHERE account_id = 202
+      AND session_id = '20000000-0000-0000-0000-000000000220'
+  `);
+  assert(
+    neighborDayAfterLock.rows.length === 1 &&
+      neighborDayAfterLock.rows[0]?.status === "OPEN" &&
+      Number(neighborDayAfterLock.rows[0]?.budget_project_units) === 10 &&
+      Number(neighborDayAfterLock.rows[0]?.consumed_project_units) === 1 &&
+      neighborDayAfterLock.rows[0]?.opened_by === "principal:operator-202",
+    `cross-tenant day lock changed the neighbor session: ${JSON.stringify(neighborDayAfterLock.rows[0])}`,
   );
 
   await database.exec(`
