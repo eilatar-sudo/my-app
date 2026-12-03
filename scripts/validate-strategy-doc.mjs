@@ -1571,7 +1571,7 @@ try {
   `);
   const auditBody = auditDef.rows[0]?.def ?? "";
   const auditTenantAt = auditBody.indexOf("accs_require_tenant");
-  const auditLockAt = auditBody.indexOf("pg_advisory_xact_lock");
+  const auditLockAt = auditBody.indexOf("accs_lock_audit_chain");
   const auditOnAt = auditBody.indexOf("set_config('accs.auditing', 'on'");
   const auditInsertAt = auditBody.indexOf("INSERT INTO agent_accs_audit_event");
   const auditOffAt = auditBody.indexOf("set_config('accs.auditing', 'off'");
@@ -1595,7 +1595,7 @@ try {
   const auditProtectBody = auditProtectDef.rows[0]?.def ?? "";
   const auditProtectTenantAt = auditProtectBody.indexOf("TENANT SCOPE REJECTED");
   const auditProtectFlagAt = auditProtectBody.indexOf("accs.auditing");
-  const auditProtectLockAt = auditProtectBody.indexOf("pg_advisory_xact_lock");
+  const auditProtectLockAt = auditProtectBody.indexOf("accs_lock_audit_chain");
   assert(
     auditProtectTenantAt !== -1 &&
       auditProtectFlagAt !== -1 &&
@@ -1603,6 +1603,22 @@ try {
       auditProtectTenantAt < auditProtectFlagAt &&
       auditProtectFlagAt < auditProtectLockAt,
     "audit trigger must reject a foreign account before the flag and the chain lock",
+  );
+  const auditLockDef = await database.query(`
+    SELECT pg_get_functiondef(oid) AS def
+    FROM pg_proc
+    WHERE proname = 'accs_lock_audit_chain'
+  `);
+  const auditLockBody = auditLockDef.rows[0]?.def ?? "";
+  const helperTenantAt = auditLockBody.indexOf("accs_require_tenant");
+  const helperLockAt = auditLockBody.indexOf("pg_advisory_xact_lock");
+  assert(
+    auditLockBody.includes("SECURITY DEFINER") &&
+      lockByName.accs_lock_tenant_day.includes("SECURITY DEFINER") &&
+      helperTenantAt !== -1 &&
+      helperLockAt !== -1 &&
+      helperTenantAt < helperLockAt,
+    "advisory locks must run as the definer after the tenant check",
   );
 
   await expectRejection(
@@ -4515,6 +4531,37 @@ try {
     );
     await expectRejection(
       "SELECT accs_lock_tenant_day(303, DATE '2026-11-29')",
+      "TENANT SCOPE REJECTED",
+    );
+    const directLocks = [
+      "pg_advisory_xact_lock(hashtext('accs-day'), hashtext('202|2026-12-01'))",
+      "pg_advisory_lock(hashtext('accs-day'), hashtext('202|2026-12-01'))",
+      "pg_advisory_xact_lock_shared(hashtext('accs-day'), hashtext('202|2026-12-01'))",
+      "pg_advisory_lock_shared(hashtext('accs-day'), hashtext('202|2026-12-01'))",
+      "pg_try_advisory_xact_lock(hashtext('accs-day'), hashtext('202|2026-12-01'))",
+      "pg_try_advisory_lock(hashtext('accs-day'), hashtext('202|2026-12-01'))",
+      "pg_try_advisory_xact_lock_shared(hashtext('accs-day'), hashtext('202|2026-12-01'))",
+      "pg_try_advisory_lock_shared(hashtext('accs-day'), hashtext('202|2026-12-01'))",
+      "pg_advisory_xact_lock(202::bigint)",
+      "pg_advisory_lock(202::bigint)",
+      "pg_advisory_xact_lock_shared(202::bigint)",
+      "pg_advisory_lock_shared(202::bigint)",
+      "pg_try_advisory_xact_lock(202::bigint)",
+      "pg_try_advisory_lock(202::bigint)",
+      "pg_try_advisory_xact_lock_shared(202::bigint)",
+      "pg_try_advisory_lock_shared(202::bigint)",
+    ];
+    for (const call of directLocks) {
+      await expectRejection(`SELECT ${call}`, "permission denied");
+    }
+    await database.exec("SELECT accs_lock_tenant_day(101, DATE '2026-12-03')");
+    await database.exec("SELECT accs_lock_audit_chain(101)");
+    await expectRejection(
+      "SELECT accs_lock_audit_chain(202)",
+      "TENANT SCOPE REJECTED",
+    );
+    await expectRejection(
+      "SELECT accs_lock_audit_chain(303)",
       "TENANT SCOPE REJECTED",
     );
   } finally {
