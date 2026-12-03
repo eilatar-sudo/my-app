@@ -1095,7 +1095,7 @@ BEGIN
     RAISE EXCEPTION 'AUDIT CHAIN REJECTED';
   END IF;
   PERFORM set_config('accs.audit_ticket', '', true);
-  PERFORM pg_advisory_xact_lock(p_account_id);
+  PERFORM accs_lock_audit_chain(p_account_id);
   SELECT digest INTO v_prev
   FROM agent_accs_audit_event
   WHERE account_id = p_account_id
@@ -1133,7 +1133,7 @@ BEGIN
   IF current_setting('accs.auditing', true) IS DISTINCT FROM 'on' THEN
     RAISE EXCEPTION 'AUDIT CHAIN REJECTED';
   END IF;
-  PERFORM pg_advisory_xact_lock(NEW.account_id);
+  PERFORM accs_lock_audit_chain(NEW.account_id);
   SELECT digest, seq INTO v_prev, v_seq
   FROM agent_accs_audit_event
   WHERE account_id = NEW.account_id
@@ -1247,13 +1247,27 @@ $$;
 CREATE FUNCTION accs_lock_tenant_day(p_account_id BIGINT, p_utc_day DATE)
 RETURNS VOID
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
 AS $$
 BEGIN
   PERFORM accs_require_tenant(p_account_id);
-  PERFORM pg_advisory_xact_lock(
-    hashtext('accs-day'),
-    hashtext(p_account_id::TEXT || '|' || p_utc_day::TEXT)
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtext('accs-day'),
+    pg_catalog.hashtext(p_account_id::TEXT || '|' || p_utc_day::TEXT)
   );
+END;
+$$;
+
+CREATE FUNCTION accs_lock_audit_chain(p_account_id BIGINT)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+  PERFORM accs_require_tenant(p_account_id);
+  PERFORM pg_catalog.pg_advisory_xact_lock(p_account_id);
 END;
 $$;
 
@@ -2239,6 +2253,23 @@ BEGIN
   END LOOP;
 END
 $rls$;
+
+REVOKE ALL ON FUNCTION pg_advisory_lock(bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_advisory_lock(integer, integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_advisory_lock_shared(bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_advisory_lock_shared(integer, integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_advisory_xact_lock(bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_advisory_xact_lock(integer, integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_advisory_xact_lock_shared(bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_advisory_xact_lock_shared(integer, integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_try_advisory_lock(bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_try_advisory_lock(integer, integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_try_advisory_lock_shared(bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_try_advisory_lock_shared(integer, integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_try_advisory_xact_lock(bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_try_advisory_xact_lock(integer, integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_try_advisory_xact_lock_shared(bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_try_advisory_xact_lock_shared(integer, integer) FROM PUBLIC;
 ```
 
 Direct writes that skip the functions still pass through the triggers.
@@ -2696,7 +2727,9 @@ neighbor's board query.
   nested expiry are rejected at the card boundary.
 - Advisory lock on audit append serializes one tenant's hash chain
   without locking another tenant's rows. The audit trigger takes that
-  same one-integer lock before it reads the tip.
+  same one-integer lock before it reads the tip. The call is
+  `accs_lock_audit_chain`. It compares the account with `app.account_id`
+  before the lock. A direct catalog call is not granted to a non-owner.
 - Tenant-day lock: `accs_lock_tenant_day` serializes card insert,
   projection, and publish for one `(account_id, utc_day)`. It uses the
   two-integer advisory namespace, so the audit chain keeps the
@@ -2704,7 +2737,10 @@ neighbor's board query.
   `app.account_id` before the lock. A mismatch, including a missing
   account, is `TENANT SCOPE REJECTED`. It does not read a session, a
   profile, a card, or a board. Another account's own session waits on
-  its own key. A same-tenant direct call still waits on that key.
+  its own key. A same-tenant direct call still waits on that key. A
+  non-owner call to `pg_advisory_lock`, `pg_advisory_xact_lock`, or their
+  shared and try forms is permission denied, for the day key and for
+  the audit-chain key. That denial takes neither lock.
 
 ## 15. Performance check for boards with 1M+ rows
 
@@ -2729,7 +2765,10 @@ schema lead with `account_id`. The session tenant check compares
 row is removed. `accs_lock_tenant_day` does that same comparison
 before the advisory lock. It does not read
 `agent_accs_session`, a profile, a card, or a board, so it cannot
-become a full scan of a 1M-row board.
+become a full scan of a 1M-row board. A non-owner cannot call the
+advisory-lock catalog functions, so that caller cannot wait on a
+neighbor key. `accs_lock_audit_chain` is the same comparison on the
+one-integer chain lock. Neither function reads a card or a board.
 
 ## 16. Auditability and replay
 
@@ -3019,7 +3058,10 @@ lookup.
   check does not read a session, a profile, a card, or a board. A
   same-tenant card insert, projection, and publish still take that
   lock. A same-tenant direct call still waits on the session account's
-  own day.
+  own day. `accs_lock_audit_chain` for another account is the same
+  error before the one-integer chain lock. A non-owner direct call to
+  the advisory-lock catalog functions is permission denied and does
+  not take either key.
 - An evidence principal cannot be rewritten. Editing the evidence
   digest does not move that principal.
 - An evidence insert for another account is `TENANT SCOPE REJECTED`
@@ -3215,6 +3257,13 @@ with `app.account_id`. A missing account is the same error. The
 neighbor's own card insert, projection, and publish still take that
 account's day lock. A same-tenant direct call still waits on the
 session account's own day.
+Reviewed 2026-12-03: a non-owner direct call to the advisory-lock
+catalog functions is permission denied. The day key and the
+audit-chain key stay untaken. `accs_lock_tenant_day` and
+`accs_lock_audit_chain` still take those locks for the session account
+after the same tenant comparison. A call for another account, including
+a missing account, stays `TENANT SCOPE REJECTED`. The comparison does
+not read a card or a board.
 This contract does
 not add a table, a GraphQL field, or a plane to answer it. The engine
 remains deterministic, tenant scoped, and unwilling to scan a 1M-row
