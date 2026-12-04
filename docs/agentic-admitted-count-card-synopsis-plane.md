@@ -213,6 +213,14 @@ setting. It does not read a session, a profile, a card, or a board. A
 missing account is the same error. A same-tenant card insert,
 projection, and publish still take that lock. A same-tenant direct
 call still waits on the session account's own day.
+Reviewed 2026-12-04 without a version bump. The seal check reads
+`public.agent_accs_synopsis`. The day fold reads
+`public.agent_accs_profile`, `public.agent_accs_day_counter`, and
+`public.agent_accs_day_column`. The audit tip and the embedding hash
+read the same way, from `public`. A temporary table of the same name
+is not that row. A `COMPLETE` day still raises `SYNOPSIS ALREADY
+SEALED`. A tally the stored counter does not hold is `SYNOPSIS DRIFT
+REJECTED`. The read is the primary key. It does not scan a board.
 
 ## 1. Why this plane, before how
 
@@ -1097,16 +1105,16 @@ BEGIN
   PERFORM set_config('accs.audit_ticket', '', true);
   PERFORM accs_lock_audit_chain(p_account_id);
   SELECT digest INTO v_prev
-  FROM agent_accs_audit_event
+  FROM public.agent_accs_audit_event
   WHERE account_id = p_account_id
   ORDER BY seq DESC
   LIMIT 1;
   SELECT COALESCE(MAX(seq), 0) + 1 INTO v_seq
-  FROM agent_accs_audit_event
+  FROM public.agent_accs_audit_event
   WHERE account_id = p_account_id;
   v_digest := accs_audit_digest(v_prev, p_event_kind, p_entity_key, v_seq);
   PERFORM set_config('accs.auditing', 'on', true);
-  INSERT INTO agent_accs_audit_event (
+  INSERT INTO public.agent_accs_audit_event (
     account_id, seq, utc_day, event_kind, entity_key, prev_digest, digest, created_at
   ) VALUES (
     p_account_id, v_seq, p_utc_day, p_event_kind, p_entity_key, v_prev, v_digest, clock_timestamp()
@@ -1135,7 +1143,7 @@ BEGIN
   END IF;
   PERFORM accs_lock_audit_chain(NEW.account_id);
   SELECT digest, seq INTO v_prev, v_seq
-  FROM agent_accs_audit_event
+  FROM public.agent_accs_audit_event
   WHERE account_id = NEW.account_id
   ORDER BY seq DESC
   LIMIT 1;
@@ -1230,7 +1238,7 @@ LANGUAGE plpgsql
 AS $$
 BEGIN
   PERFORM set_config('accs.sealing', 'on', true);
-  INSERT INTO agent_accs_day_counter AS c (
+  INSERT INTO public.agent_accs_day_counter AS c (
     account_id, utc_day, sealed_card_count, projected_count, created_at, updated_at
   ) VALUES (
     NEW.account_id, NEW.utc_day, 1, 0, clock_timestamp(), clock_timestamp()
@@ -1300,7 +1308,7 @@ BEGIN
   END IF;
   IF EXISTS (
     SELECT 1
-    FROM agent_accs_synopsis AS s
+    FROM public.agent_accs_synopsis AS s
     WHERE s.account_id = NEW.account_id
       AND s.utc_day = NEW.utc_day
       AND s.completeness = 'COMPLETE'
@@ -1528,7 +1536,7 @@ BEGIN
   END IF;
   IF TG_OP = 'INSERT' OR (TG_OP = 'UPDATE' AND NEW.digest IS DISTINCT FROM OLD.digest) THEN
     SELECT status, max_cards_per_day INTO v_status, v_max
-    FROM agent_accs_profile
+    FROM public.agent_accs_profile
     WHERE account_id = NEW.account_id
       AND profile_id = NEW.profile_id
       AND profile_version = NEW.profile_version;
@@ -1536,7 +1544,7 @@ BEGIN
       RAISE EXCEPTION 'PROFILE REJECTED';
     END IF;
     SELECT sealed_card_count, projected_count INTO v_sealed, v_projected
-    FROM agent_accs_day_counter
+    FROM public.agent_accs_day_counter
     WHERE account_id = NEW.account_id AND utc_day = NEW.utc_day;
     IF NOT FOUND THEN
       v_sealed := 0;
@@ -1564,7 +1572,7 @@ BEGIN
         COALESCE(MAX(tally) FILTER (WHERE bucket = 'REFUSED'), 0),
         COALESCE(MAX(tally) FILTER (WHERE bucket = 'OMITTED'), 0)
       INTO v_admitted, v_refused, v_omitted
-      FROM agent_accs_day_column
+      FROM public.agent_accs_day_column
       WHERE account_id = NEW.account_id AND utc_day = NEW.utc_day;
       IF v_admitted + v_refused + v_omitted IS DISTINCT FROM v_sealed THEN
         RAISE EXCEPTION 'SYNOPSIS DRIFT REJECTED';
@@ -1633,19 +1641,19 @@ BEGIN
     RAISE EXCEPTION 'DEFINITION HASH REJECTED';
   END IF;
   SELECT * INTO v_profile
-  FROM agent_accs_profile
+  FROM public.agent_accs_profile
   WHERE account_id = p_account_id
     AND profile_id = p_profile_id
     AND profile_version = p_profile_version;
   IF NOT FOUND OR v_profile.status <> 'DRAFT' OR v_profile.definition_hash IS DISTINCT FROM p_definition_hash THEN
     RAISE EXCEPTION 'DEFINITION HASH REJECTED';
   END IF;
-  UPDATE agent_accs_profile
+  UPDATE public.agent_accs_profile
   SET status = 'APPROVED', approved_at = clock_timestamp()
   WHERE account_id = p_account_id
     AND profile_id = p_profile_id
     AND profile_version = p_profile_version;
-  INSERT INTO agent_accs_procedure (
+  INSERT INTO public.agent_accs_procedure (
     account_id, procedure_ref, procedure_version, instruction_text,
     instruction_digest, engine_executes_instruction, created_at
   ) VALUES (
@@ -1708,14 +1716,14 @@ DECLARE
 BEGIN
   PERFORM accs_require_tenant(p_account_id);
   SELECT * INTO v_profile
-  FROM agent_accs_profile
+  FROM public.agent_accs_profile
   WHERE account_id = p_account_id
     AND profile_id = p_profile_id
     AND profile_version = p_profile_version;
   IF NOT FOUND OR v_profile.status <> 'APPROVED' THEN
     RAISE EXCEPTION 'PROFILE REJECTED';
   END IF;
-  INSERT INTO agent_accs_session (
+  INSERT INTO public.agent_accs_session (
     account_id, session_id, profile_id, profile_version, status,
     budget_project_units, consumed_project_units, max_cards_per_day,
     opened_by, created_at
@@ -1750,7 +1758,7 @@ BEGIN
   END IF;
   PERFORM accs_lock_tenant_day(p_account_id, p_utc_day);
   SELECT bucket::TEXT INTO v_existing
-  FROM agent_accs_projection_ledger
+  FROM public.agent_accs_projection_ledger
   WHERE account_id = p_account_id
     AND utc_day = p_utc_day
     AND consumer_principal_id = p_consumer_principal_id;
@@ -1759,7 +1767,7 @@ BEGIN
   END IF;
 
   SELECT * INTO v_session
-  FROM agent_accs_session
+  FROM public.agent_accs_session
   WHERE account_id = p_account_id AND session_id = p_session_id
   FOR UPDATE;
   IF NOT FOUND OR v_session.status <> 'OPEN' THEN
@@ -1767,7 +1775,7 @@ BEGIN
   END IF;
 
   SELECT * INTO v_profile
-  FROM agent_accs_profile
+  FROM public.agent_accs_profile
   WHERE account_id = p_account_id
     AND profile_id = v_session.profile_id
     AND profile_version = v_session.profile_version;
@@ -1776,7 +1784,7 @@ BEGIN
   END IF;
 
   SELECT * INTO v_counter
-  FROM agent_accs_day_counter
+  FROM public.agent_accs_day_counter
   WHERE account_id = p_account_id AND utc_day = p_utc_day
   FOR UPDATE;
   IF NOT FOUND THEN
@@ -1790,7 +1798,7 @@ BEGIN
   END IF;
 
   SELECT * INTO v_card
-  FROM agent_accs_sealed_card
+  FROM public.agent_accs_sealed_card
   WHERE account_id = p_account_id
     AND utc_day = p_utc_day
     AND consumer_principal_id = p_consumer_principal_id;
@@ -1827,24 +1835,24 @@ BEGIN
   END IF;
 
   PERFORM set_config('accs.projecting', 'on', true);
-  INSERT INTO agent_accs_projection_ledger (
+  INSERT INTO public.agent_accs_projection_ledger (
     account_id, utc_day, consumer_principal_id, ack_hold_card_id, bucket, projected_at
   ) VALUES (
     p_account_id, p_utc_day, p_consumer_principal_id, v_card.ack_hold_card_id,
     v_bucket, clock_timestamp()
   );
-  INSERT INTO agent_accs_day_column (
+  INSERT INTO public.agent_accs_day_column (
     account_id, utc_day, bucket, tally, updated_at
   ) VALUES (
     p_account_id, p_utc_day, v_bucket, 1, clock_timestamp()
   )
   ON CONFLICT (account_id, utc_day, bucket)
   DO UPDATE SET tally = agent_accs_day_column.tally + 1, updated_at = EXCLUDED.updated_at;
-  UPDATE agent_accs_day_counter
+  UPDATE public.agent_accs_day_counter
   SET projected_count = projected_count + 1, updated_at = clock_timestamp()
   WHERE account_id = p_account_id AND utc_day = p_utc_day;
   PERFORM set_config('accs.projecting', 'off', true);
-  UPDATE agent_accs_session
+  UPDATE public.agent_accs_session
   SET consumed_project_units = consumed_project_units + 1
   WHERE account_id = p_account_id AND session_id = p_session_id;
   v_entity := p_consumer_principal_id || '|' || v_bucket::TEXT;
@@ -1887,7 +1895,7 @@ DECLARE
 BEGIN
   PERFORM accs_require_tenant(p_account_id);
   SELECT * INTO v_profile
-  FROM agent_accs_profile
+  FROM public.agent_accs_profile
   WHERE account_id = p_account_id
     AND profile_id = p_profile_id
     AND profile_version = p_profile_version;
@@ -1898,7 +1906,7 @@ BEGIN
   PERFORM accs_lock_tenant_day(p_account_id, p_utc_day);
   PERFORM set_config('accs.publishing', 'on', true);
   SELECT sealed_card_count, projected_count INTO v_sealed, v_projected
-  FROM agent_accs_day_counter
+  FROM public.agent_accs_day_counter
   WHERE account_id = p_account_id AND utc_day = p_utc_day
   FOR UPDATE;
   IF NOT FOUND THEN
@@ -1928,7 +1936,7 @@ BEGIN
       COALESCE(MAX(tally) FILTER (WHERE bucket = 'REFUSED'), 0),
       COALESCE(MAX(tally) FILTER (WHERE bucket = 'OMITTED'), 0)
     INTO v_admitted, v_refused, v_omitted
-    FROM agent_accs_day_column
+    FROM public.agent_accs_day_column
     WHERE account_id = p_account_id AND utc_day = p_utc_day;
     IF v_admitted + v_refused + v_omitted IS DISTINCT FROM v_sealed THEN
       RAISE EXCEPTION 'SYNOPSIS DRIFT REJECTED';
@@ -1945,7 +1953,7 @@ BEGIN
   );
 
   SELECT * INTO v_existing
-  FROM agent_accs_synopsis
+  FROM public.agent_accs_synopsis
   WHERE account_id = p_account_id AND utc_day = p_utc_day
   FOR UPDATE;
   v_found := FOUND;
@@ -1964,7 +1972,7 @@ BEGIN
   END IF;
 
   IF v_found THEN
-    UPDATE agent_accs_synopsis
+    UPDATE public.agent_accs_synopsis
     SET
       admitted_tally = v_admitted,
       refused_tally = v_refused,
@@ -1980,7 +1988,7 @@ BEGIN
       published_at = clock_timestamp()
     WHERE account_id = p_account_id AND utc_day = p_utc_day;
   ELSE
-    INSERT INTO agent_accs_synopsis (
+    INSERT INTO public.agent_accs_synopsis (
       account_id, utc_day, synopsis_id, profile_id, profile_version,
       admitted_tally, refused_tally, omitted_tally, sealed_card_count,
       projected_count, max_cards_per_day, completeness, synopsis_class,
@@ -2022,7 +2030,7 @@ DECLARE
 BEGIN
   PERFORM accs_require_tenant(p_account_id);
   SELECT * INTO v_row
-  FROM agent_accs_synopsis
+  FROM public.agent_accs_synopsis
   WHERE account_id = p_account_id AND utc_day = p_utc_day;
   IF NOT FOUND OR v_row.completeness <> 'COMPLETE' THEN
     RETURN;
@@ -2055,7 +2063,7 @@ BEGIN
      OR p_board_row_estimate < 0
      OR p_board_row_estimate >= 1000000 THEN
     PERFORM set_config('accs.rejecting', 'on', true);
-    INSERT INTO agent_accs_scan_rejection (
+    INSERT INTO public.agent_accs_scan_rejection (
       account_id, rejection_id, board_row_estimate, reason, created_at
     ) VALUES (
       p_account_id, gen_random_uuid(), p_board_row_estimate,
@@ -2077,7 +2085,7 @@ AS $$
 BEGIN
   PERFORM accs_require_tenant(p_account_id);
   PERFORM set_config('accs.rejecting', 'on', true);
-  INSERT INTO agent_accs_second_reader_rejection (
+  INSERT INTO public.agent_accs_second_reader_rejection (
     account_id, rejection_id, requested_reader_principal_id, reason, created_at
   ) VALUES (
     p_account_id, gen_random_uuid(), p_requested_reader_principal_id,
@@ -2486,7 +2494,7 @@ BEGIN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
   SELECT definition_hash INTO v_hash
-  FROM agent_accs_profile
+  FROM public.agent_accs_profile
   WHERE account_id = NEW.account_id
     AND profile_id = NEW.profile_id
     AND profile_version = NEW.profile_version;
@@ -2540,6 +2548,9 @@ plane:
 
 The card does not include a consumer list, a reader principal, a fact
 body, the upstream observation triple, or the unprojected card count.
+A late card written against a temporary synopsis is not a card on the
+published day. The tallies stay the ones stored for that account and
+day.
 A tag is not an authorization decision. Operators may read that gap
 from `agent_accs_day_counter` by primary key. The perception card
 must not copy it into a tally. The profile id behind that card is the
@@ -2588,7 +2599,14 @@ that account with `app.account_id` before it takes the lock. A direct
 call for another account, including an account that has no rows, is
 `TENANT SCOPE REJECTED`. The check does not read a session, a profile,
 a card, or a board. Board reads do not take the lock, and another
-account's own session still waits on its own key. Writers of that
+account's own session still waits on its own key. The seal check
+reads `public.agent_accs_synopsis` by `(account_id, utc_day)`. A
+temporary table of that name is not the stored day, so a `COMPLETE`
+day still raises `SYNOPSIS ALREADY SEALED`. The day fold reads
+`public.agent_accs_profile`, `public.agent_accs_day_counter`, and
+`public.agent_accs_day_column` by those primary keys. A temporary
+counter cannot publish a tally the stored counter does not hold.
+Writers of that
 tenant-day wait so a `COMPLETE` tally cannot tear. That wait is the consistency
 side of the trade. The consistency choice is closed-day stability.
 `COMPLETE` does not move. Callers that still expect cards leave the
@@ -2741,6 +2759,15 @@ neighbor's board query.
   non-owner call to `pg_advisory_lock`, `pg_advisory_xact_lock`, or their
   shared and try forms is permission denied, for the day key and for
   the audit-chain key. That denial takes neither lock.
+- Stored day, not a temporary name: card insert, synopsis write,
+  audit append, projection, and the embedding hash read `public`
+  relations. A temporary table with the same name is not the stored
+  row. A `COMPLETE` day stays `SYNOPSIS ALREADY SEALED`. A fold that
+  does not match the stored counter is `SYNOPSIS DRIFT REJECTED`. An
+  embedding hash the stored profile does not have is `DEFINITION HASH
+  REJECTED`. An audit link that does not extend the stored tip is
+  `AUDIT CHAIN REJECTED`. Each read is a primary key. It does not
+  scan a board.
 
 ## 15. Performance check for boards with 1M+ rows
 
@@ -2756,7 +2783,10 @@ three tally rows. Projection reads one sealed card by
 The card table can grow with consumers. The publish path never walks
 it and never issues `COUNT` against it. The tenant-day gate is an
 advisory lock on `(account_id, utc_day)`. Publish still reads the
-counter and at most three tally rows by primary key. The counter is
+counter and at most three tally rows by primary key. The seal check
+reads `public.agent_accs_synopsis` by that same key. It does not follow
+a temporary relation, so a session-local copy cannot turn the check
+into a scan. The counter is
 maintained on insert. A tenant that seals more cards than `max_cards_per_day` still
 pays one index update per insert, then one point read that refuses the
 day. Neighbor board queries do not share that fold. Indexes in this
@@ -2844,6 +2874,7 @@ digest still matches, including `published_at` and the copied
 | Truncate of a sealed card, day counter, columnar tally, ledger, or synopsis | the same immutability error as delete |
 | Card insert while publish holds the day | `SYNOPSIS PUBLISH IN PROGRESS` |
 | Card inserted after `COMPLETE` | `SYNOPSIS ALREADY SEALED` |
+| Temporary table named like the synopsis, the day counter, the profile, or the audit tip | the same error as the stored row |
 | Approved budget mutated, including on revoke | `APPROVED PROFILE IMMUTABLE` |
 | Approved or revoked profile deleted, truncated, or re-keyed | `APPROVED PROFILE IMMUTABLE` |
 | Synopsis digest does not recompute from its columns | `SYNOPSIS DRIFT REJECTED` |
@@ -3264,6 +3295,15 @@ audit-chain key stay untaken. `accs_lock_tenant_day` and
 after the same tenant comparison. A call for another account, including
 a missing account, stays `TENANT SCOPE REJECTED`. The comparison does
 not read a card or a board.
+Reviewed 2026-12-04: a temporary table named like the synopsis, the
+day counter, the profile, or the audit tip is not the stored row.
+A card insert on a `COMPLETE` day stays `SYNOPSIS ALREADY SEALED`.
+A fold the stored counter does not hold stays `SYNOPSIS DRIFT
+REJECTED`. An embedding hash the stored profile does not have stays
+`DEFINITION HASH REJECTED`. An audit link that does not extend the
+stored tip stays `AUDIT CHAIN REJECTED`. The reads are primary keys
+on `public` relations. They do not scan a board. A same-tenant card
+insert on a day that is not `COMPLETE` still commits.
 This contract does
 not add a table, a GraphQL field, or a plane to answer it. The engine
 remains deterministic, tenant scoped, and unwilling to scan a 1M-row

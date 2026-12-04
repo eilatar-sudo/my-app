@@ -1560,7 +1560,13 @@ try {
       projectGateOffAt < projectSessionAt &&
       cardLockAt !== -1 &&
       cardSealAt !== -1 &&
-      cardLockAt < cardSealAt,
+      cardLockAt < cardSealAt &&
+      lockByName.protect_agent_accs_sealed_card.includes(
+        "public.agent_accs_synopsis",
+      ) &&
+      lockByName.publish_agent_accs_day_synopsis.includes(
+        "public.agent_accs_day_counter",
+      ),
     "tenant-day lock must precede the counter read, the ledger read, and the seal check, and the projection gate must close before the session write",
   );
 
@@ -1573,7 +1579,9 @@ try {
   const auditTenantAt = auditBody.indexOf("accs_require_tenant");
   const auditLockAt = auditBody.indexOf("accs_lock_audit_chain");
   const auditOnAt = auditBody.indexOf("set_config('accs.auditing', 'on'");
-  const auditInsertAt = auditBody.indexOf("INSERT INTO agent_accs_audit_event");
+  const auditInsertAt = auditBody.indexOf(
+    "INSERT INTO public.agent_accs_audit_event",
+  );
   const auditOffAt = auditBody.indexOf("set_config('accs.auditing', 'off'");
   assert(
     auditTenantAt !== -1 &&
@@ -1584,7 +1592,8 @@ try {
       auditTenantAt < auditLockAt &&
       auditLockAt < auditOnAt &&
       auditOnAt < auditInsertAt &&
-      auditInsertAt < auditOffAt,
+      auditInsertAt < auditOffAt &&
+      auditBody.includes("FROM public.agent_accs_audit_event"),
     "audit append must scope the tenant, lock the chain, and clear the gate before return",
   );
   const auditProtectDef = await database.query(`
@@ -3090,7 +3099,7 @@ try {
     "NEW.account_id IS DISTINCT FROM",
   );
   const embeddingHashReadAt = embeddingProtectBody.indexOf(
-    "FROM agent_accs_profile",
+    "FROM public.agent_accs_profile",
   );
   const embeddingTrigger = await database.query(`
     SELECT pg_get_triggerdef(oid) AS def
@@ -4611,6 +4620,232 @@ try {
     await database.exec("RESET ROLE");
     await database.exec("SELECT set_config('app.account_id', '101', false);");
   }
+
+  await database.exec(`
+    CREATE ROLE accs_shadow_writer NOLOGIN;
+    GRANT USAGE ON SCHEMA public TO accs_shadow_writer;
+    GRANT INSERT ON agent_accs_sealed_card TO accs_shadow_writer;
+  `);
+  await database.exec("SET ROLE accs_shadow_writer");
+  try {
+    await database.exec("SELECT set_config('app.account_id', '101', false);");
+    await database.exec(`
+      CREATE TEMP TABLE agent_accs_synopsis (
+        account_id BIGINT,
+        utc_day DATE,
+        completeness TEXT
+      );
+    `);
+    await expectRejection(
+      `INSERT INTO public.agent_accs_sealed_card (
+         account_id, utc_day, consumer_principal_id, ack_hold_card_id,
+         reader_principal_id, source_plane, hold_card_class, hold_card_reason,
+         hold_card_recorded, trusted_next_action, ack_hold_class, ack_hold_reason,
+         ack_hold_recorded, effect_observation, attested_key_kind, body_visibility,
+         access_path, inlines_fact_body, executes_tool, opens_nested_expiry,
+         packet_scan_used, ack_promoted_to_trust, sealed_at, created_at
+       ) VALUES (
+         101, DATE '2026-10-26', 'principal:consumer-shadow',
+         '40000000-0000-0000-0000-000000000199',
+         'principal:reader-1', 'ack-hold-card', 'HOLD_PERCEIVED',
+         'ACK_HELD_HOLD_PERCEIVED', TRUE, 'PERCEIVE_ACK_HELD_HOLD', 'ACK_HELD',
+         'ACKNOWLEDGED_ACKNOWLEDGEMENT_HELD', TRUE, 'ACKED',
+         'AWAITING_CONFIRMATION', 'OMITTED', 'POINT_LOOKUP',
+         FALSE, FALSE, FALSE, FALSE, FALSE,
+         TIMESTAMPTZ '2026-10-26 00:00:00+00', TIMESTAMPTZ '2026-10-26 00:00:00+00'
+       )`,
+      "SYNOPSIS ALREADY SEALED",
+    );
+  } finally {
+    await database.exec("RESET ROLE");
+    await database.exec("SELECT set_config('app.account_id', '101', false);");
+    await database.exec("DROP TABLE IF EXISTS pg_temp.agent_accs_synopsis");
+  }
+  const shadowCard = await database.query(`
+    SELECT count(*)::int AS n
+    FROM public.agent_accs_sealed_card
+    WHERE ack_hold_card_id = '40000000-0000-0000-0000-000000000199'
+  `);
+  assert(
+    Number(shadowCard.rows[0]?.n) === 0,
+    `temporary synopsis hid a COMPLETE day: ${shadowCard.rows[0]?.n}`,
+  );
+
+  await database.exec(`
+    CREATE TEMP TABLE agent_accs_profile (LIKE public.agent_accs_profile INCLUDING ALL);
+    CREATE TEMP TABLE agent_accs_day_counter (LIKE public.agent_accs_day_counter INCLUDING ALL);
+    CREATE TEMP TABLE agent_accs_day_column (LIKE public.agent_accs_day_column INCLUDING ALL);
+    INSERT INTO pg_temp.agent_accs_profile
+    SELECT * FROM public.agent_accs_profile
+    WHERE account_id = 101
+      AND profile_id = '10000000-0000-0000-0000-000000000001'
+      AND profile_version = 1;
+    INSERT INTO pg_temp.agent_accs_day_counter (
+      account_id, utc_day, sealed_card_count, projected_count, created_at, updated_at
+    ) VALUES (
+      101, DATE '2026-12-04', 1, 1, TIMESTAMPTZ '2026-12-04 00:00:00+00',
+      TIMESTAMPTZ '2026-12-04 00:00:00+00'
+    );
+    INSERT INTO pg_temp.agent_accs_day_column (
+      account_id, utc_day, bucket, tally, updated_at
+    ) VALUES (
+      101, DATE '2026-12-04', 'ADMITTED', 1, TIMESTAMPTZ '2026-12-04 00:00:00+00'
+    );
+  `);
+  const forgedDigest = await database.query(`
+    SELECT accs_synopsis_digest(
+      101, DATE '2026-12-04', '10000000-0000-0000-0000-000000000001', 1,
+      'COMPLETE', 1, 0, 0, 1
+    ) AS digest
+  `);
+  await expectRejection(
+    `SELECT set_config('accs.publishing', 'on', true);
+     INSERT INTO public.agent_accs_synopsis (
+       account_id, utc_day, synopsis_id, profile_id, profile_version,
+       admitted_tally, refused_tally, omitted_tally, sealed_card_count,
+       projected_count, max_cards_per_day, completeness, synopsis_class,
+       synopsis_reason, trusted_next_action, body_visibility, access_path,
+       metadata_trust, inlines_fact_body, executes_tool, opens_nested_expiry,
+       packet_scan_used, second_reader_granted, synopsis_steward_a,
+       synopsis_steward_b, digest, published_at
+     ) VALUES (
+       101, DATE '2026-12-04', '50000000-0000-0000-0000-000000000204',
+       '10000000-0000-0000-0000-000000000001', 1,
+       1, 0, 0, 1, 1, 100, 'COMPLETE', 'PUBLISHED', 'SEALED_CARDS_TALLIED',
+       'READ_CARD_DAY_SYNOPSIS', 'OMITTED', 'COLUMN_PRUNE', 'UNTRUSTED_METADATA',
+       FALSE, FALSE, FALSE, FALSE, FALSE, 'principal:accs-a', 'principal:accs-b',
+       '${forgedDigest.rows[0]?.digest}', TIMESTAMPTZ '2026-12-04 00:00:00+00'
+     );`,
+    "SYNOPSIS DRIFT REJECTED",
+  );
+  const forgedSynopsis = await database.query(`
+    SELECT count(*)::int AS n
+    FROM public.agent_accs_synopsis
+    WHERE account_id = 101 AND utc_day = DATE '2026-12-04'
+  `);
+  assert(
+    Number(forgedSynopsis.rows[0]?.n) === 0,
+    `temporary counter published a stored synopsis: ${forgedSynopsis.rows[0]?.n}`,
+  );
+
+  await database.exec(`
+    UPDATE pg_temp.agent_accs_profile
+    SET definition_hash = '${"e".repeat(32)}'
+    WHERE account_id = 101
+      AND profile_id = '10000000-0000-0000-0000-000000000001'
+      AND profile_version = 1;
+    INSERT INTO public.agent_accs_profile_embedding (
+      account_id, profile_id, profile_version, embedding_model, embedding_dims,
+      embedding, definition_hash, source_watermark, updated_at
+    ) VALUES (
+      101, '10000000-0000-0000-0000-000000000001', 1,
+      'reference-synopsis-tags-v1', 4, '[0.25,0.25,0.25,0.25]',
+      '${"a".repeat(32)}', 'ack-hold-card-seal', TIMESTAMPTZ '2026-12-04 00:00:00+00'
+    );
+  `);
+  await expectRejection(
+    `UPDATE public.agent_accs_profile_embedding
+     SET definition_hash = '${"e".repeat(32)}',
+         embedding = '[0.1,0.1,0.1,0.7]'
+     WHERE account_id = 101
+       AND profile_id = '10000000-0000-0000-0000-000000000001'
+       AND profile_version = 1`,
+    "DEFINITION HASH REJECTED",
+  );
+  const shadowEmbedding = await database.query(`
+    SELECT definition_hash
+    FROM public.agent_accs_profile_embedding
+    WHERE account_id = 101
+      AND profile_id = '10000000-0000-0000-0000-000000000001'
+      AND profile_version = 1
+  `);
+  assert(
+    shadowEmbedding.rows[0]?.definition_hash === "a".repeat(32),
+    `temporary profile rewrote the stored embedding hash: ${shadowEmbedding.rows[0]?.definition_hash}`,
+  );
+
+  const realTip = await database.query(`
+    SELECT seq, digest
+    FROM public.agent_accs_audit_event
+    WHERE account_id = 101
+    ORDER BY seq DESC
+    LIMIT 1
+  `);
+  await database.exec(`
+    CREATE TEMP TABLE agent_accs_audit_event (
+      LIKE public.agent_accs_audit_event INCLUDING ALL
+    );
+    INSERT INTO pg_temp.agent_accs_audit_event (
+      account_id, seq, utc_day, event_kind, entity_key, prev_digest, digest, created_at
+    ) VALUES (
+      101, 998, DATE '2026-12-04', 'CARD_PROJECTED', 'temp-tip', NULL,
+      repeat('a', 32), TIMESTAMPTZ '2026-12-04 00:00:00+00'
+    );
+  `);
+  const forgedLink = await database.query(`
+    SELECT accs_audit_digest(repeat('a', 32), 'CARD_PROJECTED', 'forged-link', 999) AS digest
+  `);
+  await expectRejection(
+    `SELECT set_config('accs.auditing', 'on', true);
+     INSERT INTO public.agent_accs_audit_event (
+       account_id, seq, utc_day, event_kind, entity_key, prev_digest, digest, created_at
+     ) VALUES (
+       101, 999, DATE '2026-12-04', 'CARD_PROJECTED', 'forged-link',
+       repeat('a', 32), '${forgedLink.rows[0]?.digest}',
+       TIMESTAMPTZ '2026-12-04 00:00:00+00'
+     );`,
+    "AUDIT CHAIN REJECTED",
+  );
+  const tipAfterShadow = await database.query(`
+    SELECT seq, digest
+    FROM public.agent_accs_audit_event
+    WHERE account_id = 101
+    ORDER BY seq DESC
+    LIMIT 1
+  `);
+  assert(
+    Number(tipAfterShadow.rows[0]?.seq) === Number(realTip.rows[0]?.seq) &&
+      tipAfterShadow.rows[0]?.digest === realTip.rows[0]?.digest,
+    `temporary audit tip extended the stored chain: ${JSON.stringify(tipAfterShadow.rows[0])}`,
+  );
+
+  await database.exec(`
+    DROP TABLE IF EXISTS pg_temp.agent_accs_profile;
+    DROP TABLE IF EXISTS pg_temp.agent_accs_day_counter;
+    DROP TABLE IF EXISTS pg_temp.agent_accs_day_column;
+    DROP TABLE IF EXISTS pg_temp.agent_accs_audit_event;
+  `);
+  await database.exec(
+    cardInsert({
+      day: "2026-12-06",
+      consumer: "principal:consumer-open-day",
+      cardId: "40000000-0000-0000-0000-000000000206",
+    }),
+  );
+  const openDay = await database.query(`
+    SELECT sealed_card_count
+    FROM public.agent_accs_day_counter
+    WHERE account_id = 101 AND utc_day = DATE '2026-12-06'
+  `);
+  const neighborAfterShadow = await database.query(`
+    SELECT status::text AS status, budget_project_units, consumed_project_units,
+           opened_by
+    FROM agent_accs_session
+    WHERE account_id = 202
+      AND session_id = '20000000-0000-0000-0000-000000000220'
+  `);
+  assert(
+    Number(openDay.rows[0]?.sealed_card_count) === 1 &&
+      neighborAfterShadow.rows.length === 1 &&
+      neighborAfterShadow.rows[0]?.status === "OPEN" &&
+      Number(neighborAfterShadow.rows[0]?.budget_project_units) === 10 &&
+      Number(neighborAfterShadow.rows[0]?.consumed_project_units) === 1 &&
+      neighborAfterShadow.rows[0]?.opened_by === "principal:operator-202",
+    `stored-day reads changed an open day or the neighbor session: ${JSON.stringify({
+      openDay: openDay.rows[0],
+      neighbor: neighborAfterShadow.rows[0],
+    })}`,
+  );
 
   console.log(
     `status ok (${sectionCount} sections, ${typeScriptBlocks.length} TypeScript blocks, GraphQL ${queryNames.length} queries / ${mutationNames.length} mutations, ${tableCount} tables, ${indexCount} indexes, ${rejectionChecks} rejection checks)`,
