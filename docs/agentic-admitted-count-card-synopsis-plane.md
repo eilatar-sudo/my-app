@@ -221,6 +221,12 @@ read the same way, from `public`. A temporary table of the same name
 is not that row. A `COMPLETE` day still raises `SYNOPSIS ALREADY
 SEALED`. A tally the stored counter does not hold is `SYNOPSIS DRIFT
 REJECTED`. The read is the primary key. It does not scan a board.
+Reviewed 2026-12-05 without a version bump. Rollup, publish, project,
+approve, and session open declare their row variables as `public` row
+types. A temporary table of the same name is not that shape.
+`read_agent_accs_rollup` returns the stored admitted, refused, and
+omitted tallies. It does not return `max_cards_per_day` in their place.
+The read is the primary key. It does not scan a board.
 
 ## 1. Why this plane, before how
 
@@ -1633,7 +1639,7 @@ CREATE FUNCTION approve_agent_accs_profile(
 LANGUAGE plpgsql
 AS $$
 DECLARE
-  v_profile agent_accs_profile%ROWTYPE;
+  v_profile public.agent_accs_profile%ROWTYPE;
   v_instruction TEXT := 'Point-look up one sealed ack-hold card by (account_id, utc_day, consumer_principal_id). Fold it into exactly one columnar bucket: ADMITTED, REFUSED, or OMITTED. Publish the day only from the three columnar tallies. FULL SCAN REJECTED when a board walk would touch 1000000 rows. Do not scan a board. Do not inline a fact body. Do not execute the tool. Do not grant a second reader. This plane does not open another nested expiry.';
 BEGIN
   PERFORM accs_require_tenant(p_account_id);
@@ -1712,7 +1718,7 @@ CREATE FUNCTION open_agent_accs_session(
 LANGUAGE plpgsql
 AS $$
 DECLARE
-  v_profile agent_accs_profile%ROWTYPE;
+  v_profile public.agent_accs_profile%ROWTYPE;
 BEGIN
   PERFORM accs_require_tenant(p_account_id);
   SELECT * INTO v_profile
@@ -1745,10 +1751,10 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
   v_existing TEXT;
-  v_session agent_accs_session%ROWTYPE;
-  v_profile agent_accs_profile%ROWTYPE;
-  v_counter agent_accs_day_counter%ROWTYPE;
-  v_card agent_accs_sealed_card%ROWTYPE;
+  v_session public.agent_accs_session%ROWTYPE;
+  v_profile public.agent_accs_profile%ROWTYPE;
+  v_counter public.agent_accs_day_counter%ROWTYPE;
+  v_card public.agent_accs_sealed_card%ROWTYPE;
   v_bucket accs_bucket;
   v_entity TEXT;
 BEGIN
@@ -1878,8 +1884,8 @@ CREATE FUNCTION publish_agent_accs_day_synopsis(
 LANGUAGE plpgsql
 AS $$
 DECLARE
-  v_profile agent_accs_profile%ROWTYPE;
-  v_existing agent_accs_synopsis%ROWTYPE;
+  v_profile public.agent_accs_profile%ROWTYPE;
+  v_existing public.agent_accs_synopsis%ROWTYPE;
   v_sealed BIGINT := 0;
   v_projected BIGINT := 0;
   v_admitted BIGINT;
@@ -2026,7 +2032,7 @@ CREATE FUNCTION read_agent_accs_rollup(
 LANGUAGE plpgsql
 AS $$
 DECLARE
-  v_row agent_accs_synopsis%ROWTYPE;
+  v_row public.agent_accs_synopsis%ROWTYPE;
 BEGIN
   PERFORM accs_require_tenant(p_account_id);
   SELECT * INTO v_row
@@ -2550,7 +2556,9 @@ The card does not include a consumer list, a reader principal, a fact
 body, the upstream observation triple, or the unprojected card count.
 A late card written against a temporary synopsis is not a card on the
 published day. The tallies stay the ones stored for that account and
-day.
+day. A temporary synopsis whose columns sit in a different order is
+not the rollup. The admitted tally the agent reads is the stored
+admitted tally.
 A tag is not an authorization decision. Operators may read that gap
 from `agent_accs_day_counter` by primary key. The perception card
 must not copy it into a tally. The profile id behind that card is the
@@ -2767,7 +2775,11 @@ neighbor's board query.
   embedding hash the stored profile does not have is `DEFINITION HASH
   REJECTED`. An audit link that does not extend the stored tip is
   `AUDIT CHAIN REJECTED`. Each read is a primary key. It does not
-  scan a board.
+  scan a board. Rollup, publish, project, approve, and session open
+  name `public` row types. A temporary table with the same columns in
+  a different order does not move `max_cards_per_day` into the admitted
+  tally. The rollup still returns the stored three tallies. That read
+  is one primary key. It does not scan a board.
 
 ## 15. Performance check for boards with 1M+ rows
 
@@ -2875,6 +2887,7 @@ digest still matches, including `published_at` and the copied
 | Card insert while publish holds the day | `SYNOPSIS PUBLISH IN PROGRESS` |
 | Card inserted after `COMPLETE` | `SYNOPSIS ALREADY SEALED` |
 | Temporary table named like the synopsis, the day counter, the profile, or the audit tip | the same error as the stored row |
+| Temporary synopsis whose column order differs from the stored row | the rollup still returns the stored tallies |
 | Approved budget mutated, including on revoke | `APPROVED PROFILE IMMUTABLE` |
 | Approved or revoked profile deleted, truncated, or re-keyed | `APPROVED PROFILE IMMUTABLE` |
 | Synopsis digest does not recompute from its columns | `SYNOPSIS DRIFT REJECTED` |
@@ -3304,6 +3317,13 @@ REJECTED`. An embedding hash the stored profile does not have stays
 stored tip stays `AUDIT CHAIN REJECTED`. The reads are primary keys
 on `public` relations. They do not scan a board. A same-tenant card
 insert on a day that is not `COMPLETE` still commits.
+Reviewed 2026-12-05: a temporary synopsis whose columns sit in a
+different order is not the rollup shape. `read_agent_accs_rollup`
+returns the stored admitted, refused, and omitted tallies. It does
+not return `max_cards_per_day` as the admitted tally. The row
+variables name `public` row types. The read is the primary key. It
+does not scan a board. A same-tenant card insert on a day that is
+not `COMPLETE` still commits.
 This contract does
 not add a table, a GraphQL field, or a plane to answer it. The engine
 remains deterministic, tenant scoped, and unwilling to scan a 1M-row
