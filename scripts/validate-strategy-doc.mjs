@@ -4847,6 +4847,74 @@ try {
     })}`,
   );
 
+  const storedRollupDay = await database.query(`
+    SELECT admitted_tally::int AS admitted, refused_tally::int AS refused,
+           omitted_tally::int AS omitted, max_cards_per_day::int AS max_cards
+    FROM public.agent_accs_synopsis
+    WHERE account_id = 101 AND utc_day = DATE '2026-10-26'
+  `);
+  await database.exec(`
+    CREATE TEMP TABLE agent_accs_synopsis (
+      account_id BIGINT,
+      utc_day DATE,
+      synopsis_id UUID,
+      profile_id UUID,
+      profile_version INTEGER,
+      max_cards_per_day INTEGER,
+      refused_tally BIGINT,
+      omitted_tally BIGINT,
+      sealed_card_count BIGINT,
+      projected_count BIGINT,
+      admitted_tally BIGINT,
+      completeness TEXT,
+      synopsis_class TEXT,
+      synopsis_reason TEXT,
+      trusted_next_action TEXT,
+      body_visibility TEXT,
+      access_path TEXT,
+      metadata_trust TEXT,
+      inlines_fact_body BOOLEAN,
+      executes_tool BOOLEAN,
+      opens_nested_expiry BOOLEAN,
+      packet_scan_used BOOLEAN,
+      second_reader_granted BOOLEAN,
+      synopsis_steward_a TEXT,
+      synopsis_steward_b TEXT,
+      digest TEXT,
+      published_at TIMESTAMPTZ
+    );
+  `);
+  const rollupDef = await database.query(`
+    SELECT pg_get_functiondef('public.read_agent_accs_rollup(bigint, date)'::regprocedure) AS def
+  `);
+  await database.exec(rollupDef.rows[0].def);
+  const shadowedRollup = await database.query(`
+    SELECT bucket, tally
+    FROM read_agent_accs_rollup(101, DATE '2026-10-26')
+    ORDER BY bucket
+  `);
+  const storedAfterShape = await database.query(`
+    SELECT admitted_tally::int AS admitted, refused_tally::int AS refused,
+           omitted_tally::int AS omitted
+    FROM public.agent_accs_synopsis
+    WHERE account_id = 101 AND utc_day = DATE '2026-10-26'
+  `);
+  assert(
+    Number(storedRollupDay.rows[0]?.admitted) === 2 &&
+      Number(storedRollupDay.rows[0]?.max_cards) === 100 &&
+      shadowedRollup.rows
+        .map((row) => `${row.bucket}:${Number(row.tally)}`)
+        .join(",") === "ADMITTED:2,REFUSED:1,OMITTED:1" &&
+      Number(storedAfterShape.rows[0]?.admitted) === 2 &&
+      Number(storedAfterShape.rows[0]?.refused) === 1 &&
+      Number(storedAfterShape.rows[0]?.omitted) === 1,
+    `temporary synopsis shape changed the rollup: ${JSON.stringify({
+      stored: storedRollupDay.rows[0],
+      rollup: shadowedRollup.rows,
+    })}`,
+  );
+  await database.exec("DROP TABLE pg_temp.agent_accs_synopsis");
+
   console.log(
     `status ok (${sectionCount} sections, ${typeScriptBlocks.length} TypeScript blocks, GraphQL ${queryNames.length} queries / ${mutationNames.length} mutations, ${tableCount} tables, ${indexCount} indexes, ${rejectionChecks} rejection checks)`,
   );
