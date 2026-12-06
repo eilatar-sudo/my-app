@@ -4915,6 +4915,104 @@ try {
   );
   await database.exec("DROP TABLE pg_temp.agent_accs_synopsis");
 
+  const qualifiedDefs = await database.query(`
+    SELECT proname, pg_get_functiondef(oid) AS def
+    FROM pg_proc
+    WHERE proname IN (
+      'read_agent_accs_rollup',
+      'accs_require_tenant',
+      'protect_agent_accs_profile',
+      'protect_agent_accs_sealed_card',
+      'bump_agent_accs_day_counter',
+      'protect_agent_accs_day_counter'
+    )
+  `);
+  await database.exec(`
+    CREATE SCHEMA accs_shadow;
+    CREATE FUNCTION accs_shadow.current_setting(setting_name text, missing_ok boolean)
+    RETURNS text LANGUAGE sql AS $$ SELECT '202'::text $$;
+    CREATE FUNCTION accs_shadow.accs_require_tenant(p_account_id bigint)
+    RETURNS void LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$;
+    CREATE FUNCTION accs_shadow.set_config(setting_name text, new_value text, is_local boolean)
+    RETURNS text LANGUAGE sql AS $$ SELECT ''::text $$;
+    CREATE FUNCTION accs_shadow.accs_lock_tenant_day(p_account_id bigint, p_utc_day date)
+    RETURNS void LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'SHADOW LOCK'; END $$;
+    CREATE FUNCTION accs_shadow.accs_audit_digest(p_prev text, p_event_kind text, p_entity_key text, p_seq bigint)
+    RETURNS text LANGUAGE sql AS $$ SELECT repeat('f', 32) $$;
+  `);
+  await database.exec(
+    "SELECT pg_catalog.set_config('search_path', 'accs_shadow, pg_catalog, public', false)",
+  );
+  for (const row of qualifiedDefs.rows) {
+    await database.exec(row.def);
+  }
+  await expectRejection(
+    "SELECT bucket, tally FROM read_agent_accs_rollup(202, DATE '2026-12-01')",
+    "TENANT SCOPE REJECTED",
+  );
+  await expectRejection(
+    "SELECT public.accs_require_tenant(202)",
+    "TENANT SCOPE REJECTED",
+  );
+  await expectRejection(
+    `INSERT INTO public.agent_accs_profile (
+       account_id, profile_id, profile_version, status, definition_hash,
+       max_cards_per_day, budget_project_units, synopsis_steward_a,
+       synopsis_steward_b, procedure_ref, evidence_id, created_at, approved_at
+     ) VALUES (
+       202, '10000000-0000-0000-0000-000000000299', 1, 'DRAFT', repeat('f', 32),
+       100, 10, 'principal:accs-a', 'principal:accs-b',
+       'procedure:fold-admitted-count-card-day',
+       '30000000-0000-0000-0000-000000000202',
+       TIMESTAMPTZ '2026-10-26 00:00:00+00', NULL
+     )`,
+    "TENANT SCOPE REJECTED",
+  );
+  const shadowPlantedProfile = await database.query(`
+    SELECT count(*)::int AS n
+    FROM public.agent_accs_profile
+    WHERE profile_id = '10000000-0000-0000-0000-000000000299'
+  `);
+  const shadowedOwnRollup = await database.query(`
+    SELECT bucket, tally
+    FROM read_agent_accs_rollup(101, DATE '2026-10-26')
+    ORDER BY bucket
+  `);
+  await database.exec(
+    cardInsert({
+      day: "2026-12-08",
+      consumer: "principal:consumer-shadow-day",
+      cardId: "40000000-0000-0000-0000-000000000208",
+    }),
+  );
+  const shadowDay = await database.query(`
+    SELECT sealed_card_count
+    FROM public.agent_accs_day_counter
+    WHERE account_id = 101 AND utc_day = DATE '2026-12-08'
+  `);
+  const neighborShadow = await database.query(`
+    SELECT admitted_tally::int AS admitted
+    FROM public.agent_accs_synopsis
+    WHERE account_id = 202 AND utc_day = DATE '2026-12-01'
+  `);
+  assert(
+    Number(shadowPlantedProfile.rows[0]?.n) === 0 &&
+      shadowedOwnRollup.rows
+        .map((row) => `${row.bucket}:${Number(row.tally)}`)
+        .join(",") === "ADMITTED:2,REFUSED:1,OMITTED:1" &&
+      Number(shadowDay.rows[0]?.sealed_card_count) === 1 &&
+      Number(neighborShadow.rows[0]?.admitted) === 0,
+    `schema ahead of pg_catalog changed the session account: ${JSON.stringify({
+      planted: shadowPlantedProfile.rows[0],
+      rollup: shadowedOwnRollup.rows,
+      day: shadowDay.rows[0],
+      neighbor: neighborShadow.rows[0],
+    })}`,
+  );
+  await database.exec(
+    "SELECT pg_catalog.set_config('search_path', 'public', false)",
+  );
+
   console.log(
     `status ok (${sectionCount} sections, ${typeScriptBlocks.length} TypeScript blocks, GraphQL ${queryNames.length} queries / ${mutationNames.length} mutations, ${tableCount} tables, ${indexCount} indexes, ${rejectionChecks} rejection checks)`,
   );
