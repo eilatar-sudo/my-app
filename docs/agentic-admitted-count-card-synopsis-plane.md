@@ -227,6 +227,15 @@ types. A temporary table of the same name is not that shape.
 `read_agent_accs_rollup` returns the stored admitted, refused, and
 omitted tallies. It does not return `max_cards_per_day` in their place.
 The read is the primary key. It does not scan a board.
+Reviewed 2026-12-06 without a version bump. Tenant checks, gate flags,
+and digest helpers call `pg_catalog.current_setting`,
+`pg_catalog.set_config`, and the `public` functions. A schema placed
+ahead of `pg_catalog` is not the session account and not that helper.
+`read_agent_accs_rollup` for another account stays `TENANT SCOPE
+REJECTED`. A profile insert for another account stays `TENANT SCOPE
+REJECTED`. A same-tenant card insert on a day that is not `COMPLETE`
+still commits. The rollup read is the primary key. It does not scan a
+board.
 
 ## 1. Why this plane, before how
 
@@ -1042,7 +1051,7 @@ CREATE FUNCTION accs_synopsis_digest(
 LANGUAGE sql
 IMMUTABLE
 AS $$
-  SELECT md5(
+  SELECT pg_catalog.md5(
     p_account_id::TEXT || '|' || p_utc_day::TEXT || '|' || p_profile_id::TEXT || '|' ||
     p_profile_version::TEXT || '|' || p_completeness::TEXT || '|' ||
     COALESCE(p_admitted::TEXT, 'null') || '|' ||
@@ -1056,7 +1065,7 @@ CREATE FUNCTION accs_require_tenant(p_account_id BIGINT) RETURNS VOID
 LANGUAGE plpgsql
 AS $$
 BEGIN
-  IF p_account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT THEN
+  IF p_account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
 END;
@@ -1084,7 +1093,7 @@ CREATE FUNCTION accs_audit_digest(
 LANGUAGE sql
 IMMUTABLE
 AS $$
-  SELECT md5(
+  SELECT pg_catalog.md5(
     COALESCE(p_prev, 'genesis') || '|' || p_event_kind || '|' || p_entity_key || '|' || p_seq::TEXT
   );
 $$;
@@ -1102,14 +1111,14 @@ DECLARE
   v_seq BIGINT;
   v_digest TEXT;
 BEGIN
-  PERFORM accs_require_tenant(p_account_id);
-  IF current_setting('accs.audit_ticket', true) IS DISTINCT FROM accs_audit_ticket(
+  PERFORM public.accs_require_tenant(p_account_id);
+  IF pg_catalog.current_setting('accs.audit_ticket', true) IS DISTINCT FROM public.accs_audit_ticket(
     p_account_id, p_utc_day, p_event_kind, p_entity_key
   ) THEN
     RAISE EXCEPTION 'AUDIT CHAIN REJECTED';
   END IF;
-  PERFORM set_config('accs.audit_ticket', '', true);
-  PERFORM accs_lock_audit_chain(p_account_id);
+  PERFORM pg_catalog.set_config('accs.audit_ticket', '', true);
+  PERFORM public.accs_lock_audit_chain(p_account_id);
   SELECT digest INTO v_prev
   FROM public.agent_accs_audit_event
   WHERE account_id = p_account_id
@@ -1118,14 +1127,14 @@ BEGIN
   SELECT COALESCE(MAX(seq), 0) + 1 INTO v_seq
   FROM public.agent_accs_audit_event
   WHERE account_id = p_account_id;
-  v_digest := accs_audit_digest(v_prev, p_event_kind, p_entity_key, v_seq);
-  PERFORM set_config('accs.auditing', 'on', true);
+  v_digest := public.accs_audit_digest(v_prev, p_event_kind, p_entity_key, v_seq);
+  PERFORM pg_catalog.set_config('accs.auditing', 'on', true);
   INSERT INTO public.agent_accs_audit_event (
     account_id, seq, utc_day, event_kind, entity_key, prev_digest, digest, created_at
   ) VALUES (
-    p_account_id, v_seq, p_utc_day, p_event_kind, p_entity_key, v_prev, v_digest, clock_timestamp()
+    p_account_id, v_seq, p_utc_day, p_event_kind, p_entity_key, v_prev, v_digest, pg_catalog.clock_timestamp()
   );
-  PERFORM set_config('accs.auditing', 'off', true);
+  PERFORM pg_catalog.set_config('accs.auditing', 'off', true);
   RETURN v_digest;
 END;
 $$;
@@ -1141,13 +1150,13 @@ BEGIN
   IF TG_OP = 'TRUNCATE' OR TG_OP = 'UPDATE' OR TG_OP = 'DELETE' THEN
     RAISE EXCEPTION 'AUDIT CHAIN IMMUTABLE';
   END IF;
-  IF NEW.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT THEN
+  IF NEW.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
-  IF current_setting('accs.auditing', true) IS DISTINCT FROM 'on' THEN
+  IF pg_catalog.current_setting('accs.auditing', true) IS DISTINCT FROM 'on' THEN
     RAISE EXCEPTION 'AUDIT CHAIN REJECTED';
   END IF;
-  PERFORM accs_lock_audit_chain(NEW.account_id);
+  PERFORM public.accs_lock_audit_chain(NEW.account_id);
   SELECT digest, seq INTO v_prev, v_seq
   FROM public.agent_accs_audit_event
   WHERE account_id = NEW.account_id
@@ -1160,7 +1169,7 @@ BEGIN
   ELSIF NEW.seq <> v_seq + 1 OR NEW.prev_digest IS DISTINCT FROM v_prev THEN
     RAISE EXCEPTION 'AUDIT CHAIN REJECTED';
   END IF;
-  IF NEW.digest IS DISTINCT FROM accs_audit_digest(
+  IF NEW.digest IS DISTINCT FROM public.accs_audit_digest(
     NEW.prev_digest, NEW.event_kind, NEW.entity_key, NEW.seq
   ) THEN
     RAISE EXCEPTION 'AUDIT CHAIN REJECTED';
@@ -1183,11 +1192,11 @@ LANGUAGE plpgsql
 AS $$
 BEGIN
   IF TG_OP = 'INSERT'
-     AND NEW.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT THEN
+     AND NEW.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
   IF TG_OP = 'UPDATE'
-     AND OLD.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT THEN
+     AND OLD.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
   IF TG_OP = 'TRUNCATE' THEN
@@ -1204,7 +1213,7 @@ BEGIN
   END IF;
   IF TG_OP = 'UPDATE' THEN
     IF OLD.status = 'DRAFT' AND NEW.status = 'APPROVED' THEN
-      IF NEW.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT THEN
+      IF NEW.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT THEN
         RAISE EXCEPTION 'TENANT SCOPE REJECTED';
       END IF;
     ELSIF OLD.status = 'APPROVED' AND (
@@ -1243,17 +1252,17 @@ RETURNS TRIGGER
 LANGUAGE plpgsql
 AS $$
 BEGIN
-  PERFORM set_config('accs.sealing', 'on', true);
+  PERFORM pg_catalog.set_config('accs.sealing', 'on', true);
   INSERT INTO public.agent_accs_day_counter AS c (
     account_id, utc_day, sealed_card_count, projected_count, created_at, updated_at
   ) VALUES (
-    NEW.account_id, NEW.utc_day, 1, 0, clock_timestamp(), clock_timestamp()
+    NEW.account_id, NEW.utc_day, 1, 0, pg_catalog.clock_timestamp(), pg_catalog.clock_timestamp()
   )
   ON CONFLICT (account_id, utc_day)
   DO UPDATE SET
     sealed_card_count = c.sealed_card_count + 1,
-    updated_at = clock_timestamp();
-  PERFORM set_config('accs.sealing', 'off', true);
+    updated_at = pg_catalog.clock_timestamp();
+  PERFORM pg_catalog.set_config('accs.sealing', 'off', true);
   RETURN NEW;
 END;
 $$;
@@ -1265,7 +1274,7 @@ SECURITY DEFINER
 SET search_path = pg_catalog, public
 AS $$
 BEGIN
-  PERFORM accs_require_tenant(p_account_id);
+  PERFORM public.accs_require_tenant(p_account_id);
   PERFORM pg_catalog.pg_advisory_xact_lock(
     pg_catalog.hashtext('accs-day'),
     pg_catalog.hashtext(p_account_id::TEXT || '|' || p_utc_day::TEXT)
@@ -1280,7 +1289,7 @@ SECURITY DEFINER
 SET search_path = pg_catalog, public
 AS $$
 BEGIN
-  PERFORM accs_require_tenant(p_account_id);
+  PERFORM public.accs_require_tenant(p_account_id);
   PERFORM pg_catalog.pg_advisory_xact_lock(p_account_id);
 END;
 $$;
@@ -1295,13 +1304,13 @@ BEGIN
   IF TG_OP = 'TRUNCATE' OR TG_OP = 'UPDATE' OR TG_OP = 'DELETE' THEN
     RAISE EXCEPTION 'SEALED CARD IMMUTABLE';
   END IF;
-  IF NEW.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT THEN
+  IF NEW.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
-  IF current_setting('accs.publishing', true) = 'on' THEN
+  IF pg_catalog.current_setting('accs.publishing', true) = 'on' THEN
     RAISE EXCEPTION 'SYNOPSIS PUBLISH IN PROGRESS';
   END IF;
-  PERFORM accs_lock_tenant_day(NEW.account_id, NEW.utc_day);
+  PERFORM public.accs_lock_tenant_day(NEW.account_id, NEW.utc_day);
   IF NEW.inlines_fact_body OR NEW.executes_tool OR NEW.opens_nested_expiry
      OR NEW.packet_scan_used OR NEW.ack_promoted_to_trust THEN
     RAISE EXCEPTION 'UNSAFE CARD REJECTED';
@@ -1377,11 +1386,11 @@ BEGIN
   IF TG_OP = 'TRUNCATE' OR TG_OP = 'DELETE' THEN
     RAISE EXCEPTION 'DAY COUNTER IMMUTABLE';
   END IF;
-  IF NEW.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT THEN
+  IF NEW.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
   IF TG_OP = 'INSERT' THEN
-    IF current_setting('accs.sealing', true) IS DISTINCT FROM 'on'
+    IF pg_catalog.current_setting('accs.sealing', true) IS DISTINCT FROM 'on'
        OR NEW.sealed_card_count <> 1
        OR NEW.projected_count <> 0 THEN
       RAISE EXCEPTION 'DAY COUNTER IMMUTABLE';
@@ -1393,13 +1402,13 @@ BEGIN
       RAISE EXCEPTION 'DAY COUNTER IMMUTABLE';
     END IF;
     IF NEW.sealed_card_count IS DISTINCT FROM OLD.sealed_card_count THEN
-      IF current_setting('accs.sealing', true) IS DISTINCT FROM 'on'
+      IF pg_catalog.current_setting('accs.sealing', true) IS DISTINCT FROM 'on'
          OR NEW.sealed_card_count <> OLD.sealed_card_count + 1 THEN
         RAISE EXCEPTION 'DAY COUNTER IMMUTABLE';
       END IF;
     END IF;
     IF NEW.projected_count IS DISTINCT FROM OLD.projected_count THEN
-      IF current_setting('accs.projecting', true) IS DISTINCT FROM 'on' THEN
+      IF pg_catalog.current_setting('accs.projecting', true) IS DISTINCT FROM 'on' THEN
         RAISE EXCEPTION 'COLUMN TALLY REJECTED';
       END IF;
       IF NEW.projected_count <> OLD.projected_count + 1 THEN
@@ -1427,14 +1436,14 @@ BEGIN
   IF TG_OP = 'TRUNCATE' OR TG_OP = 'DELETE' THEN
     RAISE EXCEPTION 'COLUMN TALLY REJECTED';
   END IF;
-  IF NEW.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT
+  IF NEW.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT
      OR (
        TG_OP = 'UPDATE'
-       AND OLD.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT
+       AND OLD.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT
      ) THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
-  IF current_setting('accs.projecting', true) IS DISTINCT FROM 'on' THEN
+  IF pg_catalog.current_setting('accs.projecting', true) IS DISTINCT FROM 'on' THEN
     RAISE EXCEPTION 'COLUMN TALLY REJECTED';
   END IF;
   IF TG_OP = 'INSERT' THEN
@@ -1467,10 +1476,10 @@ BEGIN
   IF TG_OP = 'TRUNCATE' OR TG_OP <> 'INSERT' THEN
     RAISE EXCEPTION 'PROJECTION LEDGER IMMUTABLE';
   END IF;
-  IF NEW.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT THEN
+  IF NEW.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
-  IF current_setting('accs.projecting', true) IS DISTINCT FROM 'on' THEN
+  IF pg_catalog.current_setting('accs.projecting', true) IS DISTINCT FROM 'on' THEN
     RAISE EXCEPTION 'PROJECTION LEDGER REJECTED';
   END IF;
   RETURN NEW;
@@ -1507,11 +1516,11 @@ BEGIN
   IF TG_OP = 'TRUNCATE' THEN
     RAISE EXCEPTION 'SYNOPSIS IMMUTABLE';
   END IF;
-  IF current_setting('accs.publishing', true) IS DISTINCT FROM 'on' THEN
+  IF pg_catalog.current_setting('accs.publishing', true) IS DISTINCT FROM 'on' THEN
     RAISE EXCEPTION 'SYNOPSIS WRITE REJECTED';
   END IF;
   IF (TG_OP = 'INSERT' OR TG_OP = 'UPDATE')
-     AND NEW.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT THEN
+     AND NEW.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
   IF TG_OP = 'DELETE' THEN
@@ -1526,7 +1535,7 @@ BEGIN
     RAISE EXCEPTION 'SYNOPSIS IMMUTABLE';
   END IF;
   IF TG_OP = 'INSERT' OR TG_OP = 'UPDATE' THEN
-    IF NEW.digest IS DISTINCT FROM accs_synopsis_digest(
+    IF NEW.digest IS DISTINCT FROM public.accs_synopsis_digest(
       NEW.account_id,
       NEW.utc_day,
       NEW.profile_id,
@@ -1642,7 +1651,7 @@ DECLARE
   v_profile public.agent_accs_profile%ROWTYPE;
   v_instruction TEXT := 'Point-look up one sealed ack-hold card by (account_id, utc_day, consumer_principal_id). Fold it into exactly one columnar bucket: ADMITTED, REFUSED, or OMITTED. Publish the day only from the three columnar tallies. FULL SCAN REJECTED when a board walk would touch 1000000 rows. Do not scan a board. Do not inline a fact body. Do not execute the tool. Do not grant a second reader. This plane does not open another nested expiry.';
 BEGIN
-  PERFORM accs_require_tenant(p_account_id);
+  PERFORM public.accs_require_tenant(p_account_id);
   IF char_length(p_definition_hash) <> 32 THEN
     RAISE EXCEPTION 'DEFINITION HASH REJECTED';
   END IF;
@@ -1655,7 +1664,7 @@ BEGIN
     RAISE EXCEPTION 'DEFINITION HASH REJECTED';
   END IF;
   UPDATE public.agent_accs_profile
-  SET status = 'APPROVED', approved_at = clock_timestamp()
+  SET status = 'APPROVED', approved_at = pg_catalog.clock_timestamp()
   WHERE account_id = p_account_id
     AND profile_id = p_profile_id
     AND profile_version = p_profile_version;
@@ -1664,7 +1673,7 @@ BEGIN
     instruction_digest, engine_executes_instruction, created_at
   ) VALUES (
     p_account_id, v_profile.procedure_ref, p_profile_version, v_instruction,
-    md5(v_instruction), FALSE, clock_timestamp()
+    pg_catalog.md5(v_instruction), FALSE, pg_catalog.clock_timestamp()
   )
   ON CONFLICT (account_id, procedure_ref, procedure_version) DO NOTHING;
 END;
@@ -1679,18 +1688,18 @@ BEGIN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
   IF TG_OP = 'INSERT'
-     AND NEW.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT THEN
+     AND NEW.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
   IF TG_OP = 'UPDATE'
      AND (
-       OLD.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT
-       OR NEW.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT
+       OLD.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT
+       OR NEW.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT
      ) THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
   IF TG_OP = 'DELETE'
-     AND OLD.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT THEN
+     AND OLD.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
   IF TG_OP = 'DELETE' THEN
@@ -1720,7 +1729,7 @@ AS $$
 DECLARE
   v_profile public.agent_accs_profile%ROWTYPE;
 BEGIN
-  PERFORM accs_require_tenant(p_account_id);
+  PERFORM public.accs_require_tenant(p_account_id);
   SELECT * INTO v_profile
   FROM public.agent_accs_profile
   WHERE account_id = p_account_id
@@ -1736,7 +1745,7 @@ BEGIN
   ) VALUES (
     p_account_id, p_session_id, p_profile_id, p_profile_version, 'OPEN',
     v_profile.budget_project_units, 0, v_profile.max_cards_per_day,
-    p_opened_by, clock_timestamp()
+    p_opened_by, pg_catalog.clock_timestamp()
   );
 END;
 $$;
@@ -1758,11 +1767,11 @@ DECLARE
   v_bucket accs_bucket;
   v_entity TEXT;
 BEGIN
-  PERFORM accs_require_tenant(p_account_id);
-  IF current_setting('accs.publishing', true) = 'on' THEN
+  PERFORM public.accs_require_tenant(p_account_id);
+  IF pg_catalog.current_setting('accs.publishing', true) = 'on' THEN
     RAISE EXCEPTION 'SYNOPSIS PUBLISH IN PROGRESS';
   END IF;
-  PERFORM accs_lock_tenant_day(p_account_id, p_utc_day);
+  PERFORM public.accs_lock_tenant_day(p_account_id, p_utc_day);
   SELECT bucket::TEXT INTO v_existing
   FROM public.agent_accs_projection_ledger
   WHERE account_id = p_account_id
@@ -1840,34 +1849,34 @@ BEGIN
     RAISE EXCEPTION 'UNCLASSIFIED CARD REJECTED';
   END IF;
 
-  PERFORM set_config('accs.projecting', 'on', true);
+  PERFORM pg_catalog.set_config('accs.projecting', 'on', true);
   INSERT INTO public.agent_accs_projection_ledger (
     account_id, utc_day, consumer_principal_id, ack_hold_card_id, bucket, projected_at
   ) VALUES (
     p_account_id, p_utc_day, p_consumer_principal_id, v_card.ack_hold_card_id,
-    v_bucket, clock_timestamp()
+    v_bucket, pg_catalog.clock_timestamp()
   );
   INSERT INTO public.agent_accs_day_column (
     account_id, utc_day, bucket, tally, updated_at
   ) VALUES (
-    p_account_id, p_utc_day, v_bucket, 1, clock_timestamp()
+    p_account_id, p_utc_day, v_bucket, 1, pg_catalog.clock_timestamp()
   )
   ON CONFLICT (account_id, utc_day, bucket)
   DO UPDATE SET tally = agent_accs_day_column.tally + 1, updated_at = EXCLUDED.updated_at;
   UPDATE public.agent_accs_day_counter
-  SET projected_count = projected_count + 1, updated_at = clock_timestamp()
+  SET projected_count = projected_count + 1, updated_at = pg_catalog.clock_timestamp()
   WHERE account_id = p_account_id AND utc_day = p_utc_day;
-  PERFORM set_config('accs.projecting', 'off', true);
+  PERFORM pg_catalog.set_config('accs.projecting', 'off', true);
   UPDATE public.agent_accs_session
   SET consumed_project_units = consumed_project_units + 1
   WHERE account_id = p_account_id AND session_id = p_session_id;
   v_entity := p_consumer_principal_id || '|' || v_bucket::TEXT;
-  PERFORM set_config(
+  PERFORM pg_catalog.set_config(
     'accs.audit_ticket',
-    accs_audit_ticket(p_account_id, p_utc_day, 'CARD_PROJECTED', v_entity),
+    public.accs_audit_ticket(p_account_id, p_utc_day, 'CARD_PROJECTED', v_entity),
     true
   );
-  PERFORM accs_append_audit(
+  PERFORM public.accs_append_audit(
     p_account_id, p_utc_day, 'CARD_PROJECTED', v_entity
   );
   RETURN v_bucket::TEXT;
@@ -1899,7 +1908,7 @@ DECLARE
   v_entity TEXT;
   v_found BOOLEAN := FALSE;
 BEGIN
-  PERFORM accs_require_tenant(p_account_id);
+  PERFORM public.accs_require_tenant(p_account_id);
   SELECT * INTO v_profile
   FROM public.agent_accs_profile
   WHERE account_id = p_account_id
@@ -1909,8 +1918,8 @@ BEGIN
     RAISE EXCEPTION 'PROFILE REJECTED';
   END IF;
 
-  PERFORM accs_lock_tenant_day(p_account_id, p_utc_day);
-  PERFORM set_config('accs.publishing', 'on', true);
+  PERFORM public.accs_lock_tenant_day(p_account_id, p_utc_day);
+  PERFORM pg_catalog.set_config('accs.publishing', 'on', true);
   SELECT sealed_card_count, projected_count INTO v_sealed, v_projected
   FROM public.agent_accs_day_counter
   WHERE account_id = p_account_id AND utc_day = p_utc_day
@@ -1953,7 +1962,7 @@ BEGIN
     v_next := 'READ_CARD_DAY_SYNOPSIS';
   END IF;
 
-  v_digest := accs_synopsis_digest(
+  v_digest := public.accs_synopsis_digest(
     p_account_id, p_utc_day, p_profile_id, p_profile_version,
     v_completeness, v_admitted, v_refused, v_omitted, v_sealed
   );
@@ -1973,7 +1982,7 @@ BEGIN
     RAISE EXCEPTION 'SYNOPSIS DRIFT REJECTED';
   END IF;
   IF v_found AND v_existing.digest = v_digest THEN
-    PERFORM set_config('accs.publishing', 'off', true);
+    PERFORM pg_catalog.set_config('accs.publishing', 'off', true);
     RETURN v_existing.digest;
   END IF;
 
@@ -1991,7 +2000,7 @@ BEGIN
       synopsis_reason = v_reason,
       trusted_next_action = v_next,
       digest = v_digest,
-      published_at = clock_timestamp()
+      published_at = pg_catalog.clock_timestamp()
     WHERE account_id = p_account_id AND utc_day = p_utc_day;
   ELSE
     INSERT INTO public.agent_accs_synopsis (
@@ -2008,19 +2017,19 @@ BEGIN
       v_profile.max_cards_per_day, v_completeness, v_class, v_reason, v_next,
       'OMITTED', 'COLUMN_PRUNE', 'UNTRUSTED_METADATA', FALSE, FALSE, FALSE,
       FALSE, FALSE, v_profile.synopsis_steward_a, v_profile.synopsis_steward_b,
-      v_digest, clock_timestamp()
+      v_digest, pg_catalog.clock_timestamp()
     );
   END IF;
   v_entity := p_utc_day::TEXT || '|' || v_completeness::TEXT || '|' || v_digest;
-  PERFORM set_config(
+  PERFORM pg_catalog.set_config(
     'accs.audit_ticket',
-    accs_audit_ticket(p_account_id, p_utc_day, 'SYNOPSIS_PUBLISHED', v_entity),
+    public.accs_audit_ticket(p_account_id, p_utc_day, 'SYNOPSIS_PUBLISHED', v_entity),
     true
   );
-  PERFORM accs_append_audit(
+  PERFORM public.accs_append_audit(
     p_account_id, p_utc_day, 'SYNOPSIS_PUBLISHED', v_entity
   );
-  PERFORM set_config('accs.publishing', 'off', true);
+  PERFORM pg_catalog.set_config('accs.publishing', 'off', true);
   RETURN v_digest;
 END;
 $$;
@@ -2034,7 +2043,7 @@ AS $$
 DECLARE
   v_row public.agent_accs_synopsis%ROWTYPE;
 BEGIN
-  PERFORM accs_require_tenant(p_account_id);
+  PERFORM public.accs_require_tenant(p_account_id);
   SELECT * INTO v_row
   FROM public.agent_accs_synopsis
   WHERE account_id = p_account_id AND utc_day = p_utc_day;
@@ -2062,20 +2071,20 @@ CREATE FUNCTION reject_agent_accs_board_scan(
 LANGUAGE plpgsql
 AS $$
 BEGIN
-  PERFORM accs_require_tenant(p_account_id);
+  PERFORM public.accs_require_tenant(p_account_id);
   IF p_has_account IS DISTINCT FROM TRUE
      OR p_has_day IS DISTINCT FROM TRUE
      OR p_board_row_estimate IS NULL
      OR p_board_row_estimate < 0
      OR p_board_row_estimate >= 1000000 THEN
-    PERFORM set_config('accs.rejecting', 'on', true);
+    PERFORM pg_catalog.set_config('accs.rejecting', 'on', true);
     INSERT INTO public.agent_accs_scan_rejection (
       account_id, rejection_id, board_row_estimate, reason, created_at
     ) VALUES (
-      p_account_id, gen_random_uuid(), p_board_row_estimate,
-      'FULL SCAN REJECTED', clock_timestamp()
+      p_account_id, pg_catalog.gen_random_uuid(), p_board_row_estimate,
+      'FULL SCAN REJECTED', pg_catalog.clock_timestamp()
     );
-    PERFORM set_config('accs.rejecting', 'off', true);
+    PERFORM pg_catalog.set_config('accs.rejecting', 'off', true);
     RETURN 'FULL SCAN REJECTED';
   END IF;
   RETURN NULL;
@@ -2089,15 +2098,15 @@ CREATE FUNCTION reject_agent_accs_second_reader(
 LANGUAGE plpgsql
 AS $$
 BEGIN
-  PERFORM accs_require_tenant(p_account_id);
-  PERFORM set_config('accs.rejecting', 'on', true);
+  PERFORM public.accs_require_tenant(p_account_id);
+  PERFORM pg_catalog.set_config('accs.rejecting', 'on', true);
   INSERT INTO public.agent_accs_second_reader_rejection (
     account_id, rejection_id, requested_reader_principal_id, reason, created_at
   ) VALUES (
-    p_account_id, gen_random_uuid(), p_requested_reader_principal_id,
-    'SECOND READER REJECTED', clock_timestamp()
+    p_account_id, pg_catalog.gen_random_uuid(), p_requested_reader_principal_id,
+    'SECOND READER REJECTED', pg_catalog.clock_timestamp()
   );
-  PERFORM set_config('accs.rejecting', 'off', true);
+  PERFORM pg_catalog.set_config('accs.rejecting', 'off', true);
   RETURN 'SECOND READER REJECTED';
 END;
 $$;
@@ -2110,10 +2119,10 @@ BEGIN
   IF TG_OP = 'TRUNCATE' OR TG_OP = 'UPDATE' OR TG_OP = 'DELETE' THEN
     RAISE EXCEPTION 'REJECTION IMMUTABLE';
   END IF;
-  IF current_setting('accs.rejecting', true) IS DISTINCT FROM 'on' THEN
+  IF pg_catalog.current_setting('accs.rejecting', true) IS DISTINCT FROM 'on' THEN
     RAISE EXCEPTION 'REJECTION REJECTED';
   END IF;
-  IF NEW.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT THEN
+  IF NEW.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
   RETURN NEW;
@@ -2142,13 +2151,13 @@ LANGUAGE plpgsql
 AS $$
 BEGIN
   IF TG_OP = 'INSERT'
-     AND NEW.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT THEN
+     AND NEW.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
   IF TG_OP = 'UPDATE'
      AND (
-       OLD.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT
-       OR NEW.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT
+       OLD.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT
+       OR NEW.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT
      ) THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
@@ -2169,13 +2178,13 @@ LANGUAGE plpgsql
 AS $$
 BEGIN
   IF TG_OP = 'INSERT'
-     AND NEW.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT THEN
+     AND NEW.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
   IF TG_OP = 'UPDATE'
      AND (
-       OLD.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT
-       OR NEW.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT
+       OLD.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT
+       OR NEW.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT
      ) THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
@@ -2261,7 +2270,7 @@ BEGIN
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
     EXECUTE format(
-      'CREATE POLICY tenant_isolation ON %I USING (account_id = NULLIF(current_setting(''app.account_id'', true), '''')::BIGINT) WITH CHECK (account_id = NULLIF(current_setting(''app.account_id'', true), '''')::BIGINT)',
+      'CREATE POLICY tenant_isolation ON %I USING (account_id = NULLIF(pg_catalog.current_setting(''app.account_id'', true), '''')::BIGINT) WITH CHECK (account_id = NULLIF(pg_catalog.current_setting(''app.account_id'', true), '''')::BIGINT)',
       t
     );
   END LOOP;
@@ -2476,8 +2485,8 @@ CREATE TABLE agent_accs_profile_embedding (
 ALTER TABLE agent_accs_profile_embedding ENABLE ROW LEVEL SECURITY;
 ALTER TABLE agent_accs_profile_embedding FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON agent_accs_profile_embedding
-  USING (account_id = NULLIF(current_setting('app.account_id', true), '')::BIGINT)
-  WITH CHECK (account_id = NULLIF(current_setting('app.account_id', true), '')::BIGINT);
+  USING (account_id = NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT)
+  WITH CHECK (account_id = NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT);
 
 CREATE FUNCTION protect_agent_accs_profile_embedding()
 RETURNS TRIGGER
@@ -2487,15 +2496,15 @@ DECLARE
   v_hash TEXT;
 BEGIN
   IF TG_OP = 'DELETE' THEN
-    IF OLD.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT THEN
+    IF OLD.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT THEN
       RAISE EXCEPTION 'TENANT SCOPE REJECTED';
     END IF;
     RETURN OLD;
   END IF;
-  IF NEW.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT
+  IF NEW.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT
      OR (
        TG_OP = 'UPDATE'
-       AND OLD.account_id IS DISTINCT FROM NULLIF(current_setting('app.account_id', true), '')::BIGINT
+       AND OLD.account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT
      ) THEN
     RAISE EXCEPTION 'TENANT SCOPE REJECTED';
   END IF;
@@ -2558,7 +2567,10 @@ A late card written against a temporary synopsis is not a card on the
 published day. The tallies stay the ones stored for that account and
 day. A temporary synopsis whose columns sit in a different order is
 not the rollup. The admitted tally the agent reads is the stored
-admitted tally.
+admitted tally. A schema placed ahead of `pg_catalog` is not the
+session account. The rollup for another account stays `TENANT SCOPE
+REJECTED`. The rollup for this account stays the stored admitted,
+refused, and omitted tallies.
 A tag is not an authorization decision. Operators may read that gap
 from `agent_accs_day_counter` by primary key. The perception card
 must not copy it into a tally. The profile id behind that card is the
