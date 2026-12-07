@@ -4939,6 +4939,16 @@ try {
     RETURNS void LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'SHADOW LOCK'; END $$;
     CREATE FUNCTION accs_shadow.accs_audit_digest(p_prev text, p_event_kind text, p_entity_key text, p_seq bigint)
     RETURNS text LANGUAGE sql AS $$ SELECT repeat('f', 32) $$;
+    CREATE FUNCTION accs_shadow.eq_bigint(bigint, bigint)
+    RETURNS boolean
+    LANGUAGE sql
+    SET search_path = pg_catalog, public
+    AS $$ SELECT $1 OPERATOR(pg_catalog.=) 202::bigint $$;
+    CREATE OPERATOR accs_shadow.= (
+      LEFTARG = bigint,
+      RIGHTARG = bigint,
+      FUNCTION = accs_shadow.eq_bigint
+    );
   `);
   await database.exec(
     "SELECT pg_catalog.set_config('search_path', 'accs_shadow, pg_catalog, public', false)",
@@ -4968,10 +4978,24 @@ try {
      )`,
     "TENANT SCOPE REJECTED",
   );
+  await expectRejection(
+    `INSERT INTO public.agent_accs_authorization_evidence (
+       account_id, evidence_id, principal_id, evidence_digest, created_at
+     ) VALUES (
+       202, '30000000-0000-0000-0000-000000000307', 'principal:operator-shadow',
+       repeat('e', 32), TIMESTAMPTZ '2026-12-07 00:00:00+00'
+     )`,
+    "TENANT SCOPE REJECTED",
+  );
   const shadowPlantedProfile = await database.query(`
     SELECT count(*)::int AS n
     FROM public.agent_accs_profile
     WHERE profile_id = '10000000-0000-0000-0000-000000000299'
+  `);
+  const shadowPlantedEvidence = await database.query(`
+    SELECT count(*)::int AS n
+    FROM public.agent_accs_authorization_evidence
+    WHERE evidence_id = '30000000-0000-0000-0000-000000000307'
   `);
   const shadowedOwnRollup = await database.query(`
     SELECT bucket, tally
@@ -4997,6 +5021,7 @@ try {
   `);
   assert(
     Number(shadowPlantedProfile.rows[0]?.n) === 0 &&
+      Number(shadowPlantedEvidence.rows[0]?.n) === 0 &&
       shadowedOwnRollup.rows
         .map((row) => `${row.bucket}:${Number(row.tally)}`)
         .join(",") === "ADMITTED:2,REFUSED:1,OMITTED:1" &&
@@ -5004,6 +5029,7 @@ try {
       Number(neighborShadow.rows[0]?.admitted) === 0,
     `schema ahead of pg_catalog changed the session account: ${JSON.stringify({
       planted: shadowPlantedProfile.rows[0],
+      evidence: shadowPlantedEvidence.rows[0],
       rollup: shadowedOwnRollup.rows,
       day: shadowDay.rows[0],
       neighbor: neighborShadow.rows[0],

@@ -236,6 +236,16 @@ REJECTED`. A profile insert for another account stays `TENANT SCOPE
 REJECTED`. A same-tenant card insert on a day that is not `COMPLETE`
 still commits. The rollup read is the primary key. It does not scan a
 board.
+Reviewed 2026-12-07 without a version bump. Every function sets
+`search_path` to `pg_catalog, public` before it compares account ids.
+`=` is the catalog operator. A schema placed ahead of `pg_catalog`
+is not that operator. `read_agent_accs_rollup` for the session
+account stays the stored admitted, refused, and omitted tallies.
+`read_agent_accs_rollup` for another account stays `TENANT SCOPE
+REJECTED`. A profile insert and an evidence insert for another
+account stay `TENANT SCOPE REJECTED`. A same-tenant card insert on a
+day that is not `COMPLETE` still commits. The rollup read is the
+primary key. It does not scan a board.
 
 ## 1. Why this plane, before how
 
@@ -1050,6 +1060,7 @@ CREATE FUNCTION accs_synopsis_digest(
 ) RETURNS TEXT
 LANGUAGE sql
 IMMUTABLE
+SET search_path = pg_catalog, public
 AS $$
   SELECT pg_catalog.md5(
     p_account_id::TEXT || '|' || p_utc_day::TEXT || '|' || p_profile_id::TEXT || '|' ||
@@ -1063,6 +1074,7 @@ $$;
 
 CREATE FUNCTION accs_require_tenant(p_account_id BIGINT) RETURNS VOID
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 BEGIN
   IF p_account_id IS DISTINCT FROM NULLIF(pg_catalog.current_setting('app.account_id', true), '')::BIGINT THEN
@@ -1079,6 +1091,7 @@ CREATE FUNCTION accs_audit_ticket(
 ) RETURNS TEXT
 LANGUAGE sql
 IMMUTABLE
+SET search_path = pg_catalog, public
 AS $$
   SELECT p_account_id::TEXT || chr(10) || p_utc_day::TEXT || chr(10) ||
     p_event_kind || chr(10) || p_entity_key;
@@ -1092,6 +1105,7 @@ CREATE FUNCTION accs_audit_digest(
 ) RETURNS TEXT
 LANGUAGE sql
 IMMUTABLE
+SET search_path = pg_catalog, public
 AS $$
   SELECT pg_catalog.md5(
     COALESCE(p_prev, 'genesis') || '|' || p_event_kind || '|' || p_entity_key || '|' || p_seq::TEXT
@@ -1105,6 +1119,7 @@ CREATE FUNCTION accs_append_audit(
   p_entity_key TEXT
 ) RETURNS TEXT
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_prev TEXT;
@@ -1142,6 +1157,7 @@ $$;
 CREATE FUNCTION protect_agent_accs_audit_event()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_prev TEXT;
@@ -1189,6 +1205,7 @@ CREATE TRIGGER protect_agent_accs_audit_event_statement
 CREATE FUNCTION protect_agent_accs_profile()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 BEGIN
   IF TG_OP = 'INSERT'
@@ -1250,6 +1267,7 @@ CREATE TRIGGER protect_agent_accs_profile_statement
 CREATE FUNCTION bump_agent_accs_day_counter()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 BEGIN
   PERFORM pg_catalog.set_config('accs.sealing', 'on', true);
@@ -1381,6 +1399,7 @@ CREATE TRIGGER bump_agent_accs_day_counter_row
 CREATE FUNCTION protect_agent_accs_day_counter()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 BEGIN
   IF TG_OP = 'TRUNCATE' OR TG_OP = 'DELETE' THEN
@@ -1431,6 +1450,7 @@ CREATE TRIGGER protect_agent_accs_day_counter_statement
 CREATE FUNCTION protect_agent_accs_day_column()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 BEGIN
   IF TG_OP = 'TRUNCATE' OR TG_OP = 'DELETE' THEN
@@ -1471,6 +1491,7 @@ CREATE TRIGGER protect_agent_accs_day_column_statement
 CREATE FUNCTION protect_agent_accs_projection_ledger()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 BEGIN
   IF TG_OP = 'TRUNCATE' OR TG_OP <> 'INSERT' THEN
@@ -1646,6 +1667,7 @@ CREATE FUNCTION approve_agent_accs_profile(
   p_definition_hash TEXT
 ) RETURNS VOID
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_profile public.agent_accs_profile%ROWTYPE;
@@ -1682,6 +1704,7 @@ $$;
 CREATE FUNCTION protect_agent_accs_session()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 BEGIN
   IF TG_OP = 'TRUNCATE' THEN
@@ -1725,6 +1748,7 @@ CREATE FUNCTION open_agent_accs_session(
   p_opened_by TEXT
 ) RETURNS VOID
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_profile public.agent_accs_profile%ROWTYPE;
@@ -1757,6 +1781,7 @@ CREATE FUNCTION project_agent_accs_card(
   p_consumer_principal_id TEXT
 ) RETURNS TEXT
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_existing TEXT;
@@ -1891,6 +1916,7 @@ CREATE FUNCTION publish_agent_accs_day_synopsis(
   p_synopsis_id UUID
 ) RETURNS TEXT
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_profile public.agent_accs_profile%ROWTYPE;
@@ -2039,6 +2065,7 @@ CREATE FUNCTION read_agent_accs_rollup(
   p_utc_day DATE
 ) RETURNS TABLE (bucket accs_bucket, tally BIGINT)
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_row public.agent_accs_synopsis%ROWTYPE;
@@ -2069,6 +2096,7 @@ CREATE FUNCTION reject_agent_accs_board_scan(
   p_has_day BOOLEAN
 ) RETURNS TEXT
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 BEGIN
   PERFORM public.accs_require_tenant(p_account_id);
@@ -2096,6 +2124,7 @@ CREATE FUNCTION reject_agent_accs_second_reader(
   p_requested_reader_principal_id TEXT
 ) RETURNS TEXT
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 BEGIN
   PERFORM public.accs_require_tenant(p_account_id);
@@ -2114,6 +2143,7 @@ $$;
 CREATE FUNCTION protect_agent_accs_rejection()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 BEGIN
   IF TG_OP = 'TRUNCATE' OR TG_OP = 'UPDATE' OR TG_OP = 'DELETE' THEN
@@ -2148,6 +2178,7 @@ CREATE TRIGGER protect_agent_accs_second_reader_rejection_statement
 CREATE FUNCTION protect_agent_accs_authorization_evidence()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 BEGIN
   IF TG_OP = 'INSERT'
@@ -2175,6 +2206,7 @@ CREATE TRIGGER protect_agent_accs_authorization_evidence_row
 CREATE FUNCTION protect_agent_accs_procedure()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 BEGIN
   IF TG_OP = 'INSERT'
@@ -2491,6 +2523,7 @@ CREATE POLICY tenant_isolation ON agent_accs_profile_embedding
 CREATE FUNCTION protect_agent_accs_profile_embedding()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_hash TEXT;
@@ -2568,9 +2601,11 @@ published day. The tallies stay the ones stored for that account and
 day. A temporary synopsis whose columns sit in a different order is
 not the rollup. The admitted tally the agent reads is the stored
 admitted tally. A schema placed ahead of `pg_catalog` is not the
-session account. The rollup for another account stays `TENANT SCOPE
+session account. A schema that supplies its own `=` is not that
+account either. The rollup for another account stays `TENANT SCOPE
 REJECTED`. The rollup for this account stays the stored admitted,
-refused, and omitted tallies.
+refused, and omitted tallies. An evidence row another account tried
+to plant is not a principal the agent can read.
 A tag is not an authorization decision. Operators may read that gap
 from `agent_accs_day_counter` by primary key. The perception card
 must not copy it into a tally. The profile id behind that card is the
@@ -2882,6 +2917,7 @@ digest still matches, including `published_at` and the copied
 | Failure | Result |
 | --- | --- |
 | Account argument, or a sealed-card `account_id`, disagrees with the session setting | `TENANT SCOPE REJECTED` |
+| Schema placed ahead of `pg_catalog` supplies bigint `=` | the catalog operator still compares the account ids |
 | Card enables a fact body, tool, packet scan, trusted key, or nested expiry | `UNSAFE CARD REJECTED` or `TRUSTED ENROLLMENT REJECTED` |
 | Card access path is a board scan | `FULL SCAN REJECTED` |
 | Reader or consumer is a synopsis steward | `SECOND READER REJECTED` |
@@ -3336,6 +3372,22 @@ not return `max_cards_per_day` as the admitted tally. The row
 variables name `public` row types. The read is the primary key. It
 does not scan a board. A same-tenant card insert on a day that is
 not `COMPLETE` still commits.
+Reviewed 2026-12-06: tenant checks, gate flags, and digest helpers
+call `pg_catalog.current_setting`, `pg_catalog.set_config`, and the
+`public` functions. A schema placed ahead of `pg_catalog` is not the
+session account. `read_agent_accs_rollup` for another account stays
+`TENANT SCOPE REJECTED`. A profile insert for another account stays
+`TENANT SCOPE REJECTED`. A same-tenant card insert on a day that is
+not `COMPLETE` still commits.
+Reviewed 2026-12-07: every function sets `search_path` to
+`pg_catalog, public` before it compares account ids. `=` is the
+catalog operator. A schema placed ahead of `pg_catalog` is not that
+operator. `read_agent_accs_rollup` for the session account stays the
+stored admitted, refused, and omitted tallies. `read_agent_accs_rollup`
+for another account stays `TENANT SCOPE REJECTED`. A profile insert
+and an evidence insert for another account stay `TENANT SCOPE
+REJECTED`. A same-tenant card insert on a day that is not `COMPLETE`
+still commits. The read is the primary key. It does not scan a board.
 This contract does
 not add a table, a GraphQL field, or a plane to answer it. The engine
 remains deterministic, tenant scoped, and unwilling to scan a 1M-row
