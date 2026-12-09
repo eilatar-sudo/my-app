@@ -246,6 +246,13 @@ REJECTED`. A profile insert and an evidence insert for another
 account stay `TENANT SCOPE REJECTED`. A same-tenant card insert on a
 day that is not `COMPLETE` still commits. The rollup read is the
 primary key. It does not scan a board.
+Reviewed 2026-12-09 without a version bump. `accs_synopsis_digest`,
+`accs_audit_ticket`, `accs_lock_tenant_day`, and
+`publish_agent_accs_day_synopsis` set `DateStyle` to `ISO, YMD`
+before they format `utc_day`. A session `DateStyle` of `German`,
+`SQL`, or `Postgres` is not a different digest, not a different audit
+ticket, and not a different tenant-day lock. The rollup read is the
+primary key. It does not scan a board.
 
 ## 1. Why this plane, before how
 
@@ -352,8 +359,11 @@ become `COMPLETE`.
 Classification is a pure function of the card columns. The same card
 always yields the same bucket. The digest is MD5 of the canonical
 string `account_id|utc_day|profile_id|profile_version|completeness|admitted|refused|omitted|sealed`,
-with null tallies written as `null`. No clock and no model output
-enters the digest.
+with null tallies written as `null`. `utc_day` in that string, in the
+audit ticket, in the publish entity key, and in the tenant-day lock
+is `YYYY-MM-DD`. Those four functions set `DateStyle` to `ISO, YMD`
+for that cast. A session display setting does not retarget the lock
+or rewrite the trace. No clock and no model output enters the digest.
 
 The plane does not open another nested expiry. `opens_nested_expiry`
 is stored only so a true value can be rejected. `executes_tool`,
@@ -1061,6 +1071,7 @@ CREATE FUNCTION accs_synopsis_digest(
 LANGUAGE sql
 IMMUTABLE
 SET search_path = pg_catalog, public
+SET datestyle = 'ISO, YMD'
 AS $$
   SELECT pg_catalog.md5(
     p_account_id::TEXT || '|' || p_utc_day::TEXT || '|' || p_profile_id::TEXT || '|' ||
@@ -1092,6 +1103,7 @@ CREATE FUNCTION accs_audit_ticket(
 LANGUAGE sql
 IMMUTABLE
 SET search_path = pg_catalog, public
+SET datestyle = 'ISO, YMD'
 AS $$
   SELECT p_account_id::TEXT || chr(10) || p_utc_day::TEXT || chr(10) ||
     p_event_kind || chr(10) || p_entity_key;
@@ -1290,6 +1302,7 @@ RETURNS VOID
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, public
+SET datestyle = 'ISO, YMD'
 AS $$
 BEGIN
   PERFORM public.accs_require_tenant(p_account_id);
@@ -1917,6 +1930,7 @@ CREATE FUNCTION publish_agent_accs_day_synopsis(
 ) RETURNS TEXT
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
+SET datestyle = 'ISO, YMD'
 AS $$
 DECLARE
   v_profile public.agent_accs_profile%ROWTYPE;
@@ -2602,7 +2616,8 @@ day. A temporary synopsis whose columns sit in a different order is
 not the rollup. The admitted tally the agent reads is the stored
 admitted tally. A schema placed ahead of `pg_catalog` is not the
 session account. A schema that supplies its own `=` is not that
-account either. The rollup for another account stays `TENANT SCOPE
+account either. A session `DateStyle` is not a different day and not
+a different digest. The rollup for another account stays `TENANT SCOPE
 REJECTED`. The rollup for this account stays the stored admitted,
 refused, and omitted tallies. An evidence row another account tried
 to plant is not a principal the agent can read.
@@ -2918,6 +2933,7 @@ digest still matches, including `published_at` and the copied
 | --- | --- |
 | Account argument, or a sealed-card `account_id`, disagrees with the session setting | `TENANT SCOPE REJECTED` |
 | Schema placed ahead of `pg_catalog` supplies bigint `=` | the catalog operator still compares the account ids |
+| Session `DateStyle` is `German`, `SQL`, or `Postgres` | the ISO day still forms the digest, the audit ticket, and the tenant-day lock |
 | Card enables a fact body, tool, packet scan, trusted key, or nested expiry | `UNSAFE CARD REJECTED` or `TRUSTED ENROLLMENT REJECTED` |
 | Card access path is a board scan | `FULL SCAN REJECTED` |
 | Reader or consumer is a synopsis steward | `SECOND READER REJECTED` |
@@ -3388,6 +3404,14 @@ for another account stays `TENANT SCOPE REJECTED`. A profile insert
 and an evidence insert for another account stay `TENANT SCOPE
 REJECTED`. A same-tenant card insert on a day that is not `COMPLETE`
 still commits. The read is the primary key. It does not scan a board.
+Reviewed 2026-12-09: `accs_synopsis_digest`, `accs_audit_ticket`,
+`accs_lock_tenant_day`, and `publish_agent_accs_day_synopsis` set
+`DateStyle` to `ISO, YMD` before they format `utc_day`. A session
+`DateStyle` of `German`, `SQL`, or `Postgres` keeps the ISO digest,
+the ISO audit ticket, and the same tenant-day advisory key. The
+rollup read is the primary key. It does not scan a board. A
+same-tenant card insert on a day that is not `COMPLETE` still
+commits.
 This contract does
 not add a table, a GraphQL field, or a plane to answer it. The engine
 remains deterministic, tenant scoped, and unwilling to scan a 1M-row
