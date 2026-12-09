@@ -5039,6 +5039,121 @@ try {
     "SELECT pg_catalog.set_config('search_path', 'public', false)",
   );
 
+  await database.exec("SELECT set_config('app.account_id', '101', false);");
+  await database.exec("SET datestyle = 'ISO, MDY'");
+  const isoDay = await database.query(`
+    SELECT public.accs_synopsis_digest(
+      101, DATE '2026-10-26',
+      '11111111-1111-1111-1111-111111111111'::uuid,
+      1, 'COMPLETE'::accs_completeness, 2, 1, 1, 4
+    ) AS digest,
+    public.accs_audit_ticket(
+      101, DATE '2026-10-26', 'CARD_PROJECTED', 'principal:consumer|ADMITTED'
+    ) AS ticket
+  `);
+  async function tenantDayLockKey() {
+    await database.exec("BEGIN");
+    await database.exec(
+      "SELECT public.accs_lock_tenant_day(101, DATE '2026-10-26')",
+    );
+    const locks = await database.query(`
+      SELECT classid::text || ':' || objid::text AS key
+      FROM pg_locks
+      WHERE locktype = 'advisory'
+      ORDER BY classid, objid
+    `);
+    await database.exec("ROLLBACK");
+    return locks.rows.map((row) => row.key).join(",");
+  }
+  const isoLock = await tenantDayLockKey();
+  for (const style of ["German", "SQL, MDY", "SQL, DMY", "Postgres, MDY"]) {
+    await database.exec(`SET datestyle = '${style}'`);
+    const styled = await database.query(`
+      SELECT public.accs_synopsis_digest(
+        101, DATE '2026-10-26',
+        '11111111-1111-1111-1111-111111111111'::uuid,
+        1, 'COMPLETE'::accs_completeness, 2, 1, 1, 4
+      ) AS digest,
+      public.accs_audit_ticket(
+        101, DATE '2026-10-26', 'CARD_PROJECTED', 'principal:consumer|ADMITTED'
+      ) AS ticket,
+      current_setting('DateStyle') AS session_style
+    `);
+    const styledLock = await tenantDayLockKey();
+    assert(
+      styled.rows[0]?.digest === isoDay.rows[0]?.digest &&
+        styled.rows[0]?.ticket === isoDay.rows[0]?.ticket &&
+        styledLock === isoLock &&
+        styled.rows[0]?.session_style !== "ISO, MDY",
+      `DateStyle ${style} changed the day key: ${JSON.stringify({
+        iso: isoDay.rows[0],
+        styled: styled.rows[0],
+        isoLock,
+        styledLock,
+      })}`,
+    );
+  }
+  await database.exec("SET datestyle = 'German'");
+  const styledPublish = await database.query(`
+    SELECT publish_agent_accs_day_synopsis(
+      101, '10000000-0000-0000-0000-000000000001', 1, DATE '2026-12-09',
+      'a1000000-0000-0000-0000-000000000209'
+    ) AS digest
+  `);
+  const styledAudit = await database.query(`
+    SELECT entity_key
+    FROM public.agent_accs_audit_event
+    WHERE account_id = 101 AND utc_day = DATE '2026-12-09'
+    ORDER BY seq DESC
+    LIMIT 1
+  `);
+  await database.exec("SET datestyle = 'SQL, MDY'");
+  const recomputedPublish = await database.query(`
+    SELECT public.accs_synopsis_digest(
+      101, DATE '2026-12-09',
+      '10000000-0000-0000-0000-000000000001'::uuid,
+      1, 'COMPLETE'::accs_completeness, 0, 0, 0, 0
+    ) AS digest
+  `);
+  assert(
+    styledPublish.rows[0]?.digest === recomputedPublish.rows[0]?.digest &&
+      styledAudit.rows[0]?.entity_key?.startsWith("2026-12-09|COMPLETE|"),
+    `DateStyle changed the published day trace: ${JSON.stringify({
+      published: styledPublish.rows[0],
+      recomputed: recomputedPublish.rows[0],
+      audit: styledAudit.rows[0],
+    })}`,
+  );
+  await database.exec("SET datestyle = 'German'");
+  await database.exec(
+    cardInsert({
+      day: "2026-12-10",
+      consumer: "principal:consumer-datestyle",
+      cardId: "40000000-0000-0000-0000-000000000210",
+    }),
+  );
+  const styledCard = await database.query(`
+    SELECT sealed_card_count
+    FROM public.agent_accs_day_counter
+    WHERE account_id = 101 AND utc_day = DATE '2026-12-10'
+  `);
+  const styledRollup = await database.query(`
+    SELECT bucket, tally
+    FROM read_agent_accs_rollup(101, DATE '2026-10-26')
+    ORDER BY bucket
+  `);
+  assert(
+    Number(styledCard.rows[0]?.sealed_card_count) === 1 &&
+      styledRollup.rows
+        .map((row) => `${row.bucket}:${Number(row.tally)}`)
+        .join(",") === "ADMITTED:2,REFUSED:1,OMITTED:1",
+    `DateStyle changed the stored rollup or the open day: ${JSON.stringify({
+      card: styledCard.rows[0],
+      rollup: styledRollup.rows,
+    })}`,
+  );
+  await database.exec("SET datestyle = 'ISO, MDY'");
+
   console.log(
     `status ok (${sectionCount} sections, ${typeScriptBlocks.length} TypeScript blocks, GraphQL ${queryNames.length} queries / ${mutationNames.length} mutations, ${tableCount} tables, ${indexCount} indexes, ${rejectionChecks} rejection checks)`,
   );
