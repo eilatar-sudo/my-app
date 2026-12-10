@@ -253,6 +253,14 @@ before they format `utc_day`. A session `DateStyle` of `German`,
 `SQL`, or `Postgres` is not a different digest, not a different audit
 ticket, and not a different tenant-day lock. The rollup read is the
 primary key. It does not scan a board.
+Reviewed 2026-12-10 without a version bump. `accs_lock_tenant_day`
+locks the high and low halves of a 64-bit hash of
+`account_id|utc_day`. Account 101 on 2032-12-22 and account 303 on
+2024-03-09 share a 32-bit `hashtext` and do not share that advisory
+key. The lock stays in the two-integer namespace. The audit chain
+keeps the one-integer lock. A session `TimeZone` is not a different
+digest, ticket, or key. The rollup read is the primary key. It does
+not scan a board.
 
 ## 1. Why this plane, before how
 
@@ -363,7 +371,10 @@ with null tallies written as `null`. `utc_day` in that string, in the
 audit ticket, in the publish entity key, and in the tenant-day lock
 is `YYYY-MM-DD`. Those four functions set `DateStyle` to `ISO, YMD`
 for that cast. A session display setting does not retarget the lock
-or rewrite the trace. No clock and no model output enters the digest.
+or rewrite the trace. The tenant-day advisory key is the high and low
+halves of a 64-bit hash of `account_id|utc_day`, in the two-integer
+lock namespace. A 32-bit hash of that string is not the key. No clock
+and no model output enters the digest.
 
 The plane does not open another nested expiry. `opens_nested_expiry`
 is stored only so a true value can be rejected. `executes_tool`,
@@ -1304,11 +1315,17 @@ SECURITY DEFINER
 SET search_path = pg_catalog, public
 SET datestyle = 'ISO, YMD'
 AS $$
+DECLARE
+  v_hash BIGINT;
 BEGIN
   PERFORM public.accs_require_tenant(p_account_id);
+  v_hash := pg_catalog.hashtextextended(
+    p_account_id::TEXT || '|' || p_utc_day::TEXT,
+    0::BIGINT
+  );
   PERFORM pg_catalog.pg_advisory_xact_lock(
-    pg_catalog.hashtext('accs-day'),
-    pg_catalog.hashtext(p_account_id::TEXT || '|' || p_utc_day::TEXT)
+    ((v_hash >> 32) & 4294967295)::bit(32)::integer,
+    (v_hash & 4294967295)::bit(32)::integer
   );
 END;
 $$;
@@ -2617,7 +2634,8 @@ not the rollup. The admitted tally the agent reads is the stored
 admitted tally. A schema placed ahead of `pg_catalog` is not the
 session account. A schema that supplies its own `=` is not that
 account either. A session `DateStyle` is not a different day and not
-a different digest. The rollup for another account stays `TENANT SCOPE
+a different digest. A 32-bit hash shared with another account's day
+is not that account's lock. The rollup for another account stays `TENANT SCOPE
 REJECTED`. The rollup for this account stays the stored admitted,
 refused, and omitted tallies. An evidence row another account tried
 to plant is not a principal the agent can read.
@@ -2819,9 +2837,12 @@ neighbor's board query.
   `accs_lock_audit_chain`. It compares the account with `app.account_id`
   before the lock. A direct catalog call is not granted to a non-owner.
 - Tenant-day lock: `accs_lock_tenant_day` serializes card insert,
-  projection, and publish for one `(account_id, utc_day)`. It uses the
-  two-integer advisory namespace, so the audit chain keeps the
-  one-integer lock. The function compares the account with
+  projection, and publish for one `(account_id, utc_day)`. The two
+  integers are the high and low 32 bits of a 64-bit hash of
+  `account_id|utc_day`. The audit chain keeps the one-integer lock.
+  A 32-bit `hashtext` of that string is not the lock. Account 101 on
+  2032-12-22 and account 303 on 2024-03-09 share that 32-bit hash and
+  do not share this key. The function compares the account with
   `app.account_id` before the lock. A mismatch, including a missing
   account, is `TENANT SCOPE REJECTED`. It does not read a session, a
   profile, a card, or a board. Another account's own session waits on
@@ -2856,7 +2877,10 @@ three tally rows. Projection reads one sealed card by
 
 The card table can grow with consumers. The publish path never walks
 it and never issues `COUNT` against it. The tenant-day gate is an
-advisory lock on `(account_id, utc_day)`. Publish still reads the
+advisory lock on `(account_id, utc_day)`. The key is the high and low
+halves of a 64-bit hash of that pair. Building the key does not read
+a card or a board. A 32-bit collision does not park one tenant on
+another tenant's day. Publish still reads the
 counter and at most three tally rows by primary key. The seal check
 reads `public.agent_accs_synopsis` by that same key. It does not follow
 a temporary relation, so a session-local copy cannot turn the check
@@ -3410,6 +3434,15 @@ Reviewed 2026-12-09: `accs_synopsis_digest`, `accs_audit_ticket`,
 `DateStyle` of `German`, `SQL`, or `Postgres` keeps the ISO digest,
 the ISO audit ticket, and the same tenant-day advisory key. The
 rollup read is the primary key. It does not scan a board. A
+same-tenant card insert on a day that is not `COMPLETE` still
+commits.
+Reviewed 2026-12-10: `accs_lock_tenant_day` locks the high and low
+halves of a 64-bit hash of `account_id|utc_day`. Account 101 on
+2032-12-22 and account 303 on 2024-03-09 share a 32-bit `hashtext`
+and do not share the advisory key. The lock stays in the two-integer
+namespace. The audit chain keeps the one-integer lock. A session
+`TimeZone` keeps the ISO digest, the ISO audit ticket, and that same
+key. The rollup read is the primary key. It does not scan a board. A
 same-tenant card insert on a day that is not `COMPLETE` still
 commits.
 This contract does

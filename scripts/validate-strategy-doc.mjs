@@ -1541,7 +1541,8 @@ try {
     "pg_advisory_xact_lock",
   );
   assert(
-    lockByName.accs_lock_tenant_day.includes("hashtext('accs-day')") &&
+    lockByName.accs_lock_tenant_day.includes("pg_catalog.hashtextextended") &&
+      !lockByName.accs_lock_tenant_day.includes("hashtext(") &&
       lockTenantAt !== -1 &&
       lockAcquireAt !== -1 &&
       lockTenantAt < lockAcquireAt &&
@@ -5153,6 +5154,76 @@ try {
     })}`,
   );
   await database.exec("SET datestyle = 'ISO, MDY'");
+
+  const collidedHashes = await database.query(`
+    SELECT
+      hashtext('101|2032-12-22') AS left_hash,
+      hashtext('303|2024-03-09') AS right_hash
+  `);
+  async function advisoryKeys(account, day) {
+    await database.exec(
+      `SELECT set_config('app.account_id', '${account}', false)`,
+    );
+    await database.exec("BEGIN");
+    await database.exec(
+      `SELECT public.accs_lock_tenant_day(${account}, DATE '${day}')`,
+    );
+    if (account === "101" && day === "2032-12-22") {
+      await database.exec("SELECT public.accs_lock_audit_chain(101)");
+    }
+    const locks = await database.query(`
+      SELECT classid::text || ':' || objid::text || ':' || objsubid::text AS key
+      FROM pg_locks
+      WHERE locktype = 'advisory'
+      ORDER BY objsubid, classid, objid
+    `);
+    await database.exec("ROLLBACK");
+    return locks.rows.map((row) => row.key);
+  }
+  const leftKeys = await advisoryKeys("101", "2032-12-22");
+  const rightKeys = await advisoryKeys("303", "2024-03-09");
+  const repeatedKeys = await advisoryKeys("101", "2032-12-22");
+  await database.exec("SET TimeZone = 'America/Los_Angeles'");
+  const zonedDigest = await database.query(`
+    SELECT public.accs_synopsis_digest(
+      101, DATE '2026-10-26',
+      '11111111-1111-1111-1111-111111111111'::uuid,
+      1, 'COMPLETE'::accs_completeness, 2, 1, 1, 4
+    ) AS digest,
+    public.accs_audit_ticket(
+      101, DATE '2026-10-26', 'CARD_PROJECTED', 'principal:consumer|ADMITTED'
+    ) AS ticket
+  `);
+  const zonedLock = await advisoryKeys("101", "2026-10-26");
+  const isoDayLock = await (async () => {
+    await database.exec("SET TimeZone = 'UTC'");
+    return advisoryKeys("101", "2026-10-26");
+  })();
+  assert(
+    Number(collidedHashes.rows[0]?.left_hash) ===
+      Number(collidedHashes.rows[0]?.right_hash) &&
+      leftKeys.length === 2 &&
+      leftKeys[0]?.endsWith(":1") &&
+      leftKeys[1]?.endsWith(":2") &&
+      leftKeys[1] !== rightKeys.join(",") &&
+      rightKeys.length === 1 &&
+      rightKeys[0]?.endsWith(":2") &&
+      repeatedKeys.join(",") === leftKeys.join(",") &&
+      zonedDigest.rows[0]?.digest === isoDay.rows[0]?.digest &&
+      zonedDigest.rows[0]?.ticket === isoDay.rows[0]?.ticket &&
+      zonedLock.join(",") === isoDayLock.join(","),
+    `tenant-day lock coupled a 32-bit hash or followed TimeZone: ${JSON.stringify({
+      hashes: collidedHashes.rows[0],
+      left: leftKeys,
+      right: rightKeys,
+      repeated: repeatedKeys,
+      zoned: zonedDigest.rows[0],
+      zonedLock,
+      isoDayLock,
+    })}`,
+  );
+  await database.exec("SET TimeZone = 'UTC'");
+  await database.exec("SELECT set_config('app.account_id', '101', false);");
 
   console.log(
     `status ok (${sectionCount} sections, ${typeScriptBlocks.length} TypeScript blocks, GraphQL ${queryNames.length} queries / ${mutationNames.length} mutations, ${tableCount} tables, ${indexCount} indexes, ${rejectionChecks} rejection checks)`,
