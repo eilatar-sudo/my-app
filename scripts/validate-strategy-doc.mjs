@@ -5225,6 +5225,134 @@ try {
   await database.exec("SET TimeZone = 'UTC'");
   await database.exec("SELECT set_config('app.account_id', '101', false);");
 
+  const pointLookupFunctions = [
+    "accs_append_audit",
+    "protect_agent_accs_audit_event",
+    "protect_agent_accs_sealed_card",
+    "protect_agent_accs_synopsis",
+    "approve_agent_accs_profile",
+    "open_agent_accs_session",
+    "project_agent_accs_card",
+    "publish_agent_accs_day_synopsis",
+    "read_agent_accs_rollup",
+    "protect_agent_accs_profile_embedding",
+  ];
+  const scanPins = await database.query(`
+    SELECT p.proname, s.setting
+    FROM pg_proc AS p
+    CROSS JOIN LATERAL unnest(p.proconfig) AS s(setting)
+    WHERE p.proname = ANY($1::text[])
+  `, [pointLookupFunctions]);
+  const pinsByName = new Map();
+  for (const row of scanPins.rows) {
+    const current = pinsByName.get(row.proname) ?? [];
+    current.push(row.setting);
+    pinsByName.set(row.proname, current);
+  }
+  for (const name of pointLookupFunctions) {
+    const settings = pinsByName.get(name) ?? [];
+    assert(
+      settings.includes("enable_seqscan=off") &&
+        settings.includes("enable_indexscan=on") &&
+        settings.includes("enable_bitmapscan=on") &&
+        settings.includes("enable_indexonlyscan=on"),
+      `${name} does not pin index scans: ${settings.join("; ")}`,
+    );
+  }
+  await database.exec(`
+    SET enable_indexscan = off;
+    SET enable_bitmapscan = off;
+    SET enable_indexonlyscan = off;
+    SET enable_seqscan = on;
+    SET seq_page_cost = 0;
+    SET random_page_cost = 1000000;
+    SET cpu_index_tuple_cost = 1000000;
+  `);
+  const nakedPlan = await database.query(`
+    EXPLAIN
+    SELECT *
+    FROM public.agent_accs_sealed_card
+    WHERE account_id = 101
+      AND utc_day = DATE '2026-12-14'
+      AND consumer_principal_id = 'principal:consumer-scan-guard'
+  `);
+  const nakedPlanText = nakedPlan.rows
+    .map((row) => row["QUERY PLAN"])
+    .join("\n");
+  assert(
+    nakedPlanText.includes("Seq Scan on agent_accs_sealed_card"),
+    `session planner settings did not walk the card table: ${nakedPlanText}`,
+  );
+  await database.exec(
+    cardInsert({
+      day: "2026-12-14",
+      consumer: "principal:consumer-scan-guard",
+      cardId: "40000000-0000-0000-0000-000000000214",
+    }),
+  );
+  await database.exec("BEGIN");
+  await database.exec(`
+    SET LOCAL enable_seqscan = off;
+    SET LOCAL enable_indexscan = on;
+    SET LOCAL enable_bitmapscan = on;
+    SET LOCAL enable_indexonlyscan = on;
+  `);
+  const pinnedPlan = await database.query(`
+    EXPLAIN
+    SELECT *
+    FROM public.agent_accs_sealed_card
+    WHERE account_id = 101
+      AND utc_day = DATE '2026-12-14'
+      AND consumer_principal_id = 'principal:consumer-scan-guard'
+  `);
+  await database.exec("ROLLBACK");
+  const pinnedPlanText = pinnedPlan.rows
+    .map((row) => row["QUERY PLAN"])
+    .join("\n");
+  const guardedProject = await database.query(`
+    SELECT project_agent_accs_card(
+      101, '20000000-0000-0000-0000-000000000001', DATE '2026-12-14',
+      'principal:consumer-scan-guard'
+    ) AS bucket
+  `);
+  const guardedRollup = await database.query(`
+    SELECT bucket, tally
+    FROM read_agent_accs_rollup(101, DATE '2026-10-26')
+    ORDER BY bucket
+  `);
+  const sessionPlanner = await database.query(`
+    SELECT current_setting('enable_indexscan') AS indexscan,
+           current_setting('enable_seqscan') AS seqscan,
+           current_setting('seq_page_cost') AS seq_cost
+  `);
+  assert(
+    pinnedPlanText.includes("Index Scan using agent_accs_sealed_card_pkey") &&
+      !pinnedPlanText.includes("Seq Scan") &&
+      guardedProject.rows[0]?.bucket === "ADMITTED" &&
+      guardedRollup.rows
+        .map((row) => `${row.bucket}:${Number(row.tally)}`)
+        .join(",") === "ADMITTED:2,REFUSED:1,OMITTED:1" &&
+      sessionPlanner.rows[0]?.indexscan === "off" &&
+      sessionPlanner.rows[0]?.seqscan === "on" &&
+      sessionPlanner.rows[0]?.seq_cost === "0",
+    `planner settings walked the board or changed the tally: ${JSON.stringify({
+      naked: nakedPlanText,
+      pinned: pinnedPlanText,
+      project: guardedProject.rows[0],
+      rollup: guardedRollup.rows,
+      session: sessionPlanner.rows[0],
+    })}`,
+  );
+  await database.exec(`
+    RESET enable_indexscan;
+    RESET enable_bitmapscan;
+    RESET enable_indexonlyscan;
+    RESET enable_seqscan;
+    RESET seq_page_cost;
+    RESET random_page_cost;
+    RESET cpu_index_tuple_cost;
+  `);
+
   console.log(
     `status ok (${sectionCount} sections, ${typeScriptBlocks.length} TypeScript blocks, GraphQL ${queryNames.length} queries / ${mutationNames.length} mutations, ${tableCount} tables, ${indexCount} indexes, ${rejectionChecks} rejection checks)`,
   );

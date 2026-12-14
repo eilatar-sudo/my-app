@@ -1143,6 +1143,10 @@ CREATE FUNCTION accs_append_audit(
 ) RETURNS TEXT
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
+SET enable_seqscan = off
+SET enable_indexscan = on
+SET enable_bitmapscan = on
+SET enable_indexonlyscan = on
 AS $$
 DECLARE
   v_prev TEXT;
@@ -1181,6 +1185,10 @@ CREATE FUNCTION protect_agent_accs_audit_event()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
+SET enable_seqscan = off
+SET enable_indexscan = on
+SET enable_bitmapscan = on
+SET enable_indexonlyscan = on
 AS $$
 DECLARE
   v_prev TEXT;
@@ -1347,6 +1355,10 @@ RETURNS TRIGGER
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, public
+SET enable_seqscan = off
+SET enable_indexscan = on
+SET enable_bitmapscan = on
+SET enable_indexonlyscan = on
 AS $$
 BEGIN
   IF TG_OP = 'TRUNCATE' OR TG_OP = 'UPDATE' OR TG_OP = 'DELETE' THEN
@@ -1550,6 +1562,10 @@ RETURNS TRIGGER
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, public
+SET enable_seqscan = off
+SET enable_indexscan = on
+SET enable_bitmapscan = on
+SET enable_indexonlyscan = on
 AS $$
 DECLARE
   v_status accs_profile_status;
@@ -1698,6 +1714,10 @@ CREATE FUNCTION approve_agent_accs_profile(
 ) RETURNS VOID
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
+SET enable_seqscan = off
+SET enable_indexscan = on
+SET enable_bitmapscan = on
+SET enable_indexonlyscan = on
 AS $$
 DECLARE
   v_profile public.agent_accs_profile%ROWTYPE;
@@ -1779,6 +1799,10 @@ CREATE FUNCTION open_agent_accs_session(
 ) RETURNS VOID
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
+SET enable_seqscan = off
+SET enable_indexscan = on
+SET enable_bitmapscan = on
+SET enable_indexonlyscan = on
 AS $$
 DECLARE
   v_profile public.agent_accs_profile%ROWTYPE;
@@ -1812,6 +1836,10 @@ CREATE FUNCTION project_agent_accs_card(
 ) RETURNS TEXT
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
+SET enable_seqscan = off
+SET enable_indexscan = on
+SET enable_bitmapscan = on
+SET enable_indexonlyscan = on
 AS $$
 DECLARE
   v_existing TEXT;
@@ -1948,6 +1976,10 @@ CREATE FUNCTION publish_agent_accs_day_synopsis(
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
 SET datestyle = 'ISO, YMD'
+SET enable_seqscan = off
+SET enable_indexscan = on
+SET enable_bitmapscan = on
+SET enable_indexonlyscan = on
 AS $$
 DECLARE
   v_profile public.agent_accs_profile%ROWTYPE;
@@ -2097,6 +2129,10 @@ CREATE FUNCTION read_agent_accs_rollup(
 ) RETURNS TABLE (bucket accs_bucket, tally BIGINT)
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
+SET enable_seqscan = off
+SET enable_indexscan = on
+SET enable_bitmapscan = on
+SET enable_indexonlyscan = on
 AS $$
 DECLARE
   v_row public.agent_accs_synopsis%ROWTYPE;
@@ -2555,6 +2591,10 @@ CREATE FUNCTION protect_agent_accs_profile_embedding()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
+SET enable_seqscan = off
+SET enable_indexscan = on
+SET enable_bitmapscan = on
+SET enable_indexonlyscan = on
 AS $$
 DECLARE
   v_hash TEXT;
@@ -2635,7 +2675,9 @@ admitted tally. A schema placed ahead of `pg_catalog` is not the
 session account. A schema that supplies its own `=` is not that
 account either. A session `DateStyle` is not a different day and not
 a different digest. A 32-bit hash shared with another account's day
-is not that account's lock. The rollup for another account stays `TENANT SCOPE
+is not that account's lock. A session that turns index scans off, or
+that prices a sequential page at zero, is not a different tally.
+Projection still reads one sealed card by primary key. The rollup for another account stays `TENANT SCOPE
 REJECTED`. The rollup for this account stays the stored admitted,
 refused, and omitted tallies. An evidence row another account tried
 to plant is not a principal the agent can read.
@@ -2862,7 +2904,15 @@ neighbor's board query.
   name `public` row types. A temporary table with the same columns in
   a different order does not move `max_cards_per_day` into the admitted
   tally. The rollup still returns the stored three tallies. That read
-  is one primary key. It does not scan a board.
+  is one primary key. It does not scan a board. A session that turns
+  index scans off, or that sets `seq_page_cost` to zero, would
+  otherwise plan that primary-key read as a sequential scan of
+  `agent_accs_sealed_card`. The functions that read a stored row set
+  `enable_seqscan` off and turn index scans back on for that call.
+  The tradeoff is planner flexibility against neighbor latency: the
+  session cannot retune that lookup, and the call does not walk a
+  board while it holds the tenant-day lock. The tallies stay the
+  stored tallies.
 
 ## 15. Performance check for boards with 1M+ rows
 
@@ -2873,7 +2923,19 @@ rows or more. Publish and rollup read
 `(account_id, utc_day)`. The columnar segment primary key is
 `(account_id, utc_day, bucket)`, so a complete day touches at most
 three tally rows. Projection reads one sealed card by
-`(account_id, utc_day, consumer_principal_id)`.
+`(account_id, utc_day, consumer_principal_id)`. On a board of 20,000
+sealed cards, turning index scans off plans the lookup as a sequential
+scan, and so does setting `seq_page_cost` to zero while index scans
+stay available. Either plan walks every sealed card. At 1,000,000
+rows it walks the board while the tenant-day lock is held.
+`project_agent_accs_card` and the other functions that read a stored
+row set `enable_seqscan` off and set `enable_indexscan`,
+`enable_bitmapscan`, and `enable_indexonlyscan` on for the call. The
+session's planner flags are restored when the call returns. The
+tradeoff is plan flexibility versus neighbor latency: an operator
+cannot retune this lookup from the session, and a neighbor's card
+pages stay out of the scan. The agent still perceives the stored
+admitted, refused, and omitted tallies.
 
 The card table can grow with consumers. The publish path never walks
 it and never issues `COUNT` against it. The tenant-day gate is an
@@ -2958,6 +3020,7 @@ digest still matches, including `published_at` and the copied
 | Account argument, or a sealed-card `account_id`, disagrees with the session setting | `TENANT SCOPE REJECTED` |
 | Schema placed ahead of `pg_catalog` supplies bigint `=` | the catalog operator still compares the account ids |
 | Session `DateStyle` is `German`, `SQL`, or `Postgres` | the ISO day still forms the digest, the audit ticket, and the tenant-day lock |
+| Session turns index scans off, or sets `seq_page_cost` to zero | the primary-key read stays an index scan |
 | Card enables a fact body, tool, packet scan, trusted key, or nested expiry | `UNSAFE CARD REJECTED` or `TRUSTED ENROLLMENT REJECTED` |
 | Card access path is a board scan | `FULL SCAN REJECTED` |
 | Reader or consumer is a synopsis steward | `SECOND READER REJECTED` |
@@ -3445,6 +3508,14 @@ namespace. The audit chain keeps the one-integer lock. A session
 key. The rollup read is the primary key. It does not scan a board. A
 same-tenant card insert on a day that is not `COMPLETE` still
 commits.
+Reviewed 2026-12-14: a session that disables index scans, or that sets
+`seq_page_cost` to zero, sequentially scans `agent_accs_sealed_card`
+when that lookup is planned in the session. The functions that read a
+stored row set `enable_seqscan` off and re-enable index scans for the
+call. Projecting one admitted card still returns `ADMITTED`. The
+stored rollup stays admitted 2, refused 1, omitted 1. That read is
+the primary key. It does not scan a board. A same-tenant card insert
+on a day that is not `COMPLETE` still commits.
 This contract does
 not add a table, a GraphQL field, or a plane to answer it. The engine
 remains deterministic, tenant scoped, and unwilling to scan a 1M-row
