@@ -5255,7 +5255,9 @@ try {
       settings.includes("enable_seqscan=off") &&
         settings.includes("enable_indexscan=on") &&
         settings.includes("enable_bitmapscan=on") &&
-        settings.includes("enable_indexonlyscan=on"),
+        settings.includes("enable_indexonlyscan=on") &&
+        settings.includes("random_page_cost=4") &&
+        settings.includes("cpu_operator_cost=0.0025"),
       `${name} does not pin index scans: ${settings.join("; ")}`,
     );
   }
@@ -5351,6 +5353,118 @@ try {
     RESET seq_page_cost;
     RESET random_page_cost;
     RESET cpu_index_tuple_cost;
+  `);
+
+  await database.exec(`
+    SET enable_seqscan = off;
+    SET enable_indexscan = on;
+    SET enable_bitmapscan = on;
+    SET enable_indexonlyscan = on;
+    SET random_page_cost = 1.79769e+308;
+    SET cpu_operator_cost = 0.0025;
+  `);
+  const randomCostPlan = await database.query(`
+    EXPLAIN
+    SELECT *
+    FROM public.agent_accs_sealed_card
+    WHERE account_id = 101
+      AND utc_day = DATE '2026-12-14'
+      AND consumer_principal_id = 'principal:consumer-scan-guard'
+  `);
+  const randomCostPlanText = randomCostPlan.rows
+    .map((row) => row["QUERY PLAN"])
+    .join("\n");
+  await database.exec(`
+    SET random_page_cost = 4;
+    SET cpu_operator_cost = 1.79769e+308;
+  `);
+  const operatorCostPlan = await database.query(`
+    EXPLAIN
+    SELECT *
+    FROM public.agent_accs_sealed_card
+    WHERE account_id = 101
+      AND utc_day = DATE '2026-12-14'
+      AND consumer_principal_id = 'principal:consumer-scan-guard'
+  `);
+  const operatorCostPlanText = operatorCostPlan.rows
+    .map((row) => row["QUERY PLAN"])
+    .join("\n");
+  await database.exec("BEGIN");
+  await database.exec(`
+    SET LOCAL enable_seqscan = off;
+    SET LOCAL enable_indexscan = on;
+    SET LOCAL enable_bitmapscan = on;
+    SET LOCAL enable_indexonlyscan = on;
+    SET LOCAL random_page_cost = 4;
+    SET LOCAL cpu_operator_cost = 0.0025;
+  `);
+  const costPinnedPlan = await database.query(`
+    EXPLAIN
+    SELECT *
+    FROM public.agent_accs_sealed_card
+    WHERE account_id = 101
+      AND utc_day = DATE '2026-12-14'
+      AND consumer_principal_id = 'principal:consumer-scan-guard'
+  `);
+  await database.exec("ROLLBACK");
+  const costPinnedPlanText = costPinnedPlan.rows
+    .map((row) => row["QUERY PLAN"])
+    .join("\n");
+  await database.exec(
+    cardInsert({
+      day: "2026-12-15",
+      consumer: "principal:consumer-cost-guard",
+      cardId: "40000000-0000-0000-0000-000000000215",
+    }),
+  );
+  const costGuardedProject = await database.query(`
+    SELECT project_agent_accs_card(
+      101, '20000000-0000-0000-0000-000000000001', DATE '2026-12-15',
+      'principal:consumer-cost-guard'
+    ) AS bucket
+  `);
+  const costGuardedRollup = await database.query(`
+    SELECT bucket, tally
+    FROM read_agent_accs_rollup(101, DATE '2026-10-26')
+    ORDER BY bucket
+  `);
+  const sessionCosts = await database.query(`
+    SELECT current_setting('random_page_cost') AS random_cost,
+           current_setting('cpu_operator_cost') AS operator_cost
+  `);
+  assert(
+    randomCostPlanText.includes("Index Scan using agent_accs_card_id_idx") &&
+      randomCostPlanText.includes("Index Cond: (account_id = 101)") &&
+      !randomCostPlanText.includes("agent_accs_sealed_card_pkey") &&
+      operatorCostPlanText.includes("Index Scan using agent_accs_card_id_idx") &&
+      operatorCostPlanText.includes("Index Cond: (account_id = 101)") &&
+      !operatorCostPlanText.includes("agent_accs_sealed_card_pkey") &&
+      costPinnedPlanText.includes(
+        "Index Scan using agent_accs_sealed_card_pkey",
+      ) &&
+      !costPinnedPlanText.includes("agent_accs_card_id_idx") &&
+      costGuardedProject.rows[0]?.bucket === "ADMITTED" &&
+      costGuardedRollup.rows
+        .map((row) => `${row.bucket}:${Number(row.tally)}`)
+        .join(",") === "ADMITTED:2,REFUSED:1,OMITTED:1" &&
+      sessionCosts.rows[0]?.random_cost === "4" &&
+      sessionCosts.rows[0]?.operator_cost === "1.79769e+308",
+    `overflowed planner costs left the primary key: ${JSON.stringify({
+      random: randomCostPlanText,
+      operator: operatorCostPlanText,
+      pinned: costPinnedPlanText,
+      project: costGuardedProject.rows[0],
+      rollup: costGuardedRollup.rows,
+      session: sessionCosts.rows[0],
+    })}`,
+  );
+  await database.exec(`
+    RESET enable_indexscan;
+    RESET enable_bitmapscan;
+    RESET enable_indexonlyscan;
+    RESET enable_seqscan;
+    RESET random_page_cost;
+    RESET cpu_operator_cost;
   `);
 
   console.log(

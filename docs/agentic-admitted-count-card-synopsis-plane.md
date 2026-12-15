@@ -1147,6 +1147,8 @@ SET enable_seqscan = off
 SET enable_indexscan = on
 SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
+SET random_page_cost = 4
+SET cpu_operator_cost = 0.0025
 AS $$
 DECLARE
   v_prev TEXT;
@@ -1189,6 +1191,8 @@ SET enable_seqscan = off
 SET enable_indexscan = on
 SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
+SET random_page_cost = 4
+SET cpu_operator_cost = 0.0025
 AS $$
 DECLARE
   v_prev TEXT;
@@ -1359,6 +1363,8 @@ SET enable_seqscan = off
 SET enable_indexscan = on
 SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
+SET random_page_cost = 4
+SET cpu_operator_cost = 0.0025
 AS $$
 BEGIN
   IF TG_OP = 'TRUNCATE' OR TG_OP = 'UPDATE' OR TG_OP = 'DELETE' THEN
@@ -1566,6 +1572,8 @@ SET enable_seqscan = off
 SET enable_indexscan = on
 SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
+SET random_page_cost = 4
+SET cpu_operator_cost = 0.0025
 AS $$
 DECLARE
   v_status accs_profile_status;
@@ -1718,6 +1726,8 @@ SET enable_seqscan = off
 SET enable_indexscan = on
 SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
+SET random_page_cost = 4
+SET cpu_operator_cost = 0.0025
 AS $$
 DECLARE
   v_profile public.agent_accs_profile%ROWTYPE;
@@ -1803,6 +1813,8 @@ SET enable_seqscan = off
 SET enable_indexscan = on
 SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
+SET random_page_cost = 4
+SET cpu_operator_cost = 0.0025
 AS $$
 DECLARE
   v_profile public.agent_accs_profile%ROWTYPE;
@@ -1840,6 +1852,8 @@ SET enable_seqscan = off
 SET enable_indexscan = on
 SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
+SET random_page_cost = 4
+SET cpu_operator_cost = 0.0025
 AS $$
 DECLARE
   v_existing TEXT;
@@ -1980,6 +1994,8 @@ SET enable_seqscan = off
 SET enable_indexscan = on
 SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
+SET random_page_cost = 4
+SET cpu_operator_cost = 0.0025
 AS $$
 DECLARE
   v_profile public.agent_accs_profile%ROWTYPE;
@@ -2133,6 +2149,8 @@ SET enable_seqscan = off
 SET enable_indexscan = on
 SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
+SET random_page_cost = 4
+SET cpu_operator_cost = 0.0025
 AS $$
 DECLARE
   v_row public.agent_accs_synopsis%ROWTYPE;
@@ -2595,6 +2613,8 @@ SET enable_seqscan = off
 SET enable_indexscan = on
 SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
+SET random_page_cost = 4
+SET cpu_operator_cost = 0.0025
 AS $$
 DECLARE
   v_hash TEXT;
@@ -2677,7 +2697,9 @@ account either. A session `DateStyle` is not a different day and not
 a different digest. A 32-bit hash shared with another account's day
 is not that account's lock. A session that turns index scans off, or
 that prices a sequential page at zero, is not a different tally.
-Projection still reads one sealed card by primary key. The rollup for another account stays `TENANT SCOPE
+A session that prices a random page or an operator at the top of the
+real range is not a different tally either. Projection still reads
+one sealed card by primary key. The rollup for another account stays `TENANT SCOPE
 REJECTED`. The rollup for this account stays the stored admitted,
 refused, and omitted tallies. An evidence row another account tried
 to plant is not a principal the agent can read.
@@ -2907,12 +2929,17 @@ neighbor's board query.
   is one primary key. It does not scan a board. A session that turns
   index scans off, or that sets `seq_page_cost` to zero, would
   otherwise plan that primary-key read as a sequential scan of
-  `agent_accs_sealed_card`. The functions that read a stored row set
-  `enable_seqscan` off and turn index scans back on for that call.
-  The tradeoff is planner flexibility against neighbor latency: the
-  session cannot retune that lookup, and the call does not walk a
-  board while it holds the tenant-day lock. The tallies stay the
-  stored tallies.
+  `agent_accs_sealed_card`. A session that sets `random_page_cost` or
+  `cpu_operator_cost` to the top of the real range keeps index scans
+  on and still leaves the primary key: those costs become non-finite,
+  and the planner uses `agent_accs_card_id_idx`, whose condition is
+  only `account_id`. That walk still visits every sealed card for the
+  account. The functions that read a stored row set `enable_seqscan`
+  off, turn index scans back on, and pin `random_page_cost` to 4 and
+  `cpu_operator_cost` to 0.0025 for that call. The tradeoff is planner
+  flexibility against neighbor latency: the session cannot retune that
+  lookup, and the call does not walk a board while it holds the
+  tenant-day lock. The tallies stay the stored tallies.
 
 ## 15. Performance check for boards with 1M+ rows
 
@@ -2930,12 +2957,19 @@ stay available. Either plan walks every sealed card. At 1,000,000
 rows it walks the board while the tenant-day lock is held.
 `project_agent_accs_card` and the other functions that read a stored
 row set `enable_seqscan` off and set `enable_indexscan`,
-`enable_bitmapscan`, and `enable_indexonlyscan` on for the call. The
-session's planner flags are restored when the call returns. The
-tradeoff is plan flexibility versus neighbor latency: an operator
-cannot retune this lookup from the session, and a neighbor's card
-pages stay out of the scan. The agent still perceives the stored
-admitted, refused, and omitted tallies.
+`enable_bitmapscan`, and `enable_indexonlyscan` on for the call. They
+also pin `random_page_cost` to 4 and `cpu_operator_cost` to 0.0025.
+On four sealed cards, either cost at `1.79769e+308` plans an index
+scan of `agent_accs_card_id_idx` with `Index Cond: (account_id = 101)`
+and removes the other three rows in the filter. At 1,000,000 cards
+for that account it walks the board while the tenant-day lock is
+held. With the two costs pinned, the same lookup is an index scan on
+`agent_accs_sealed_card_pkey`. The session's planner flags and costs
+are restored when the call returns. The tradeoff is plan flexibility
+versus neighbor latency: an operator cannot retune this lookup from
+the session, and a neighbor's card pages stay out of the scan. The
+agent still perceives the stored admitted, refused, and omitted
+tallies.
 
 The card table can grow with consumers. The publish path never walks
 it and never issues `COUNT` against it. The tenant-day gate is an
@@ -3021,6 +3055,7 @@ digest still matches, including `published_at` and the copied
 | Schema placed ahead of `pg_catalog` supplies bigint `=` | the catalog operator still compares the account ids |
 | Session `DateStyle` is `German`, `SQL`, or `Postgres` | the ISO day still forms the digest, the audit ticket, and the tenant-day lock |
 | Session turns index scans off, or sets `seq_page_cost` to zero | the primary-key read stays an index scan |
+| Session sets `random_page_cost` or `cpu_operator_cost` to the top of the real range | the sealed-card read stays on `agent_accs_sealed_card_pkey` |
 | Card enables a fact body, tool, packet scan, trusted key, or nested expiry | `UNSAFE CARD REJECTED` or `TRUSTED ENROLLMENT REJECTED` |
 | Card access path is a board scan | `FULL SCAN REJECTED` |
 | Reader or consumer is a synopsis steward | `SECOND READER REJECTED` |
@@ -3512,6 +3547,15 @@ Reviewed 2026-12-14: a session that disables index scans, or that sets
 `seq_page_cost` to zero, sequentially scans `agent_accs_sealed_card`
 when that lookup is planned in the session. The functions that read a
 stored row set `enable_seqscan` off and re-enable index scans for the
+call. Projecting one admitted card still returns `ADMITTED`. The
+stored rollup stays admitted 2, refused 1, omitted 1. That read is
+the primary key. It does not scan a board. A same-tenant card insert
+on a day that is not `COMPLETE` still commits.
+Reviewed 2026-12-15: `random_page_cost` or `cpu_operator_cost` at
+`1.79769e+308` makes the primary-key cost non-finite. The planner
+then scans `agent_accs_card_id_idx` by `account_id` only and filters
+the day and the consumer. The functions that read a stored row pin
+`random_page_cost` to 4 and `cpu_operator_cost` to 0.0025 for the
 call. Projecting one admitted card still returns `ADMITTED`. The
 stored rollup stays admitted 2, refused 1, omitted 1. That read is
 the primary key. It does not scan a board. A same-tenant card insert
