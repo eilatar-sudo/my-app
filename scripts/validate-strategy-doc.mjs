@@ -5257,7 +5257,9 @@ try {
         settings.includes("enable_bitmapscan=on") &&
         settings.includes("enable_indexonlyscan=on") &&
         settings.includes("random_page_cost=4") &&
-        settings.includes("cpu_operator_cost=0.0025"),
+        settings.includes("cpu_operator_cost=0.0025") &&
+        settings.includes("cpu_index_tuple_cost=0.005") &&
+        settings.includes("cpu_tuple_cost=0.01"),
       `${name} does not pin index scans: ${settings.join("; ")}`,
     );
   }
@@ -5465,6 +5467,161 @@ try {
     RESET enable_seqscan;
     RESET random_page_cost;
     RESET cpu_operator_cost;
+  `);
+
+  await database.exec(`
+    INSERT INTO agent_accs_sealed_card (
+      account_id, utc_day, consumer_principal_id, ack_hold_card_id,
+      reader_principal_id, source_plane, hold_card_class, hold_card_reason,
+      hold_card_recorded, trusted_next_action, ack_hold_class, ack_hold_reason,
+      ack_hold_recorded, effect_observation, attested_key_kind, body_visibility,
+      access_path, inlines_fact_body, executes_tool, opens_nested_expiry,
+      packet_scan_used, ack_promoted_to_trust, sealed_at, created_at
+    )
+    SELECT
+      101,
+      DATE '2026-12-16',
+      'principal:consumer-tuple-' || g,
+      ('42000000-0000-0000-0000-' || lpad(g::text, 12, '0'))::uuid,
+      'principal:reader-1',
+      'ack-hold-card',
+      'HOLD_PERCEIVED',
+      'ACK_HELD_HOLD_PERCEIVED',
+      TRUE,
+      'PERCEIVE_ACK_HELD_HOLD',
+      'ACK_HELD',
+      'ACKNOWLEDGED_ACKNOWLEDGEMENT_HELD',
+      TRUE,
+      'ACKED',
+      'AWAITING_CONFIRMATION',
+      'OMITTED',
+      'POINT_LOOKUP',
+      FALSE, FALSE, FALSE, FALSE, FALSE,
+      TIMESTAMPTZ '2026-10-26 00:00:00+00',
+      TIMESTAMPTZ '2026-10-26 00:00:00+00'
+    FROM generate_series(1, 200) AS g;
+    ANALYZE public.agent_accs_sealed_card;
+  `);
+  await database.exec(`
+    SET enable_seqscan = off;
+    SET enable_indexscan = on;
+    SET enable_bitmapscan = on;
+    SET enable_indexonlyscan = on;
+    SET random_page_cost = 4;
+    SET cpu_operator_cost = 0.0025;
+    SET cpu_index_tuple_cost = 1.79769e+308;
+    SET cpu_tuple_cost = 0.01;
+  `);
+  const indexTuplePlan = await database.query(`
+    EXPLAIN
+    SELECT *
+    FROM public.agent_accs_sealed_card
+    WHERE account_id = 101
+      AND utc_day = DATE '2026-12-16'
+      AND consumer_principal_id = 'principal:consumer-tuple-1'
+  `);
+  const indexTuplePlanText = indexTuplePlan.rows
+    .map((row) => row["QUERY PLAN"])
+    .join("\n");
+  await database.exec(`
+    SET cpu_index_tuple_cost = 0.005;
+    SET cpu_tuple_cost = 1.79769e+308;
+  `);
+  const heapTuplePlan = await database.query(`
+    EXPLAIN
+    SELECT *
+    FROM public.agent_accs_sealed_card
+    WHERE account_id = 101
+      AND utc_day = DATE '2026-12-16'
+      AND consumer_principal_id = 'principal:consumer-tuple-1'
+  `);
+  const heapTuplePlanText = heapTuplePlan.rows
+    .map((row) => row["QUERY PLAN"])
+    .join("\n");
+  await database.exec("BEGIN");
+  await database.exec(`
+    SET LOCAL enable_seqscan = off;
+    SET LOCAL enable_indexscan = on;
+    SET LOCAL enable_bitmapscan = on;
+    SET LOCAL enable_indexonlyscan = on;
+    SET LOCAL random_page_cost = 4;
+    SET LOCAL cpu_operator_cost = 0.0025;
+    SET LOCAL cpu_index_tuple_cost = 0.005;
+    SET LOCAL cpu_tuple_cost = 0.01;
+  `);
+  const tuplePinnedPlan = await database.query(`
+    EXPLAIN
+    SELECT *
+    FROM public.agent_accs_sealed_card
+    WHERE account_id = 101
+      AND utc_day = DATE '2026-12-16'
+      AND consumer_principal_id = 'principal:consumer-tuple-1'
+  `);
+  await database.exec("ROLLBACK");
+  const tuplePinnedPlanText = tuplePinnedPlan.rows
+    .map((row) => row["QUERY PLAN"])
+    .join("\n");
+  await database.exec(`
+    ${cardInsert({
+      day: "2026-12-17",
+      consumer: "principal:consumer-tuple-guard",
+      cardId: "42000000-0000-0000-0000-000000000999",
+    })}
+    SELECT open_agent_accs_session(
+      101, '20000000-0000-0000-0000-000000000216',
+      '10000000-0000-0000-0000-000000000001', 1, 'principal:operator'
+    );
+  `);
+  const tupleGuardedProject = await database.query(`
+    SELECT project_agent_accs_card(
+      101, '20000000-0000-0000-0000-000000000216', DATE '2026-12-17',
+      'principal:consumer-tuple-guard'
+    ) AS bucket
+  `);
+  const tupleGuardedRollup = await database.query(`
+    SELECT bucket, tally
+    FROM read_agent_accs_rollup(101, DATE '2026-10-26')
+    ORDER BY bucket
+  `);
+  const sessionTupleCosts = await database.query(`
+    SELECT current_setting('cpu_index_tuple_cost') AS index_cost,
+           current_setting('cpu_tuple_cost') AS tuple_cost
+  `);
+  assert(
+    indexTuplePlanText.includes("Index Scan using agent_accs_card_id_idx") &&
+      indexTuplePlanText.includes("Index Cond: (account_id = 101)") &&
+      !indexTuplePlanText.includes("agent_accs_sealed_card_pkey") &&
+      heapTuplePlanText.includes("Index Scan using agent_accs_card_id_idx") &&
+      heapTuplePlanText.includes("Index Cond: (account_id = 101)") &&
+      !heapTuplePlanText.includes("agent_accs_sealed_card_pkey") &&
+      tuplePinnedPlanText.includes(
+        "Index Scan using agent_accs_sealed_card_pkey",
+      ) &&
+      !tuplePinnedPlanText.includes("agent_accs_card_id_idx") &&
+      tupleGuardedProject.rows[0]?.bucket === "ADMITTED" &&
+      tupleGuardedRollup.rows
+        .map((row) => `${row.bucket}:${Number(row.tally)}`)
+        .join(",") === "ADMITTED:2,REFUSED:1,OMITTED:1" &&
+      sessionTupleCosts.rows[0]?.index_cost === "0.005" &&
+      sessionTupleCosts.rows[0]?.tuple_cost === "1.79769e+308",
+    `overflowed tuple costs left the primary key: ${JSON.stringify({
+      index: indexTuplePlanText,
+      heap: heapTuplePlanText,
+      pinned: tuplePinnedPlanText,
+      project: tupleGuardedProject.rows[0],
+      rollup: tupleGuardedRollup.rows,
+      session: sessionTupleCosts.rows[0],
+    })}`,
+  );
+  await database.exec(`
+    RESET enable_indexscan;
+    RESET enable_bitmapscan;
+    RESET enable_indexonlyscan;
+    RESET enable_seqscan;
+    RESET random_page_cost;
+    RESET cpu_operator_cost;
+    RESET cpu_index_tuple_cost;
+    RESET cpu_tuple_cost;
   `);
 
   console.log(
