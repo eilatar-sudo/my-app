@@ -1149,6 +1149,8 @@ SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
 SET random_page_cost = 4
 SET cpu_operator_cost = 0.0025
+SET cpu_index_tuple_cost = 0.005
+SET cpu_tuple_cost = 0.01
 AS $$
 DECLARE
   v_prev TEXT;
@@ -1193,6 +1195,8 @@ SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
 SET random_page_cost = 4
 SET cpu_operator_cost = 0.0025
+SET cpu_index_tuple_cost = 0.005
+SET cpu_tuple_cost = 0.01
 AS $$
 DECLARE
   v_prev TEXT;
@@ -1365,6 +1369,8 @@ SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
 SET random_page_cost = 4
 SET cpu_operator_cost = 0.0025
+SET cpu_index_tuple_cost = 0.005
+SET cpu_tuple_cost = 0.01
 AS $$
 BEGIN
   IF TG_OP = 'TRUNCATE' OR TG_OP = 'UPDATE' OR TG_OP = 'DELETE' THEN
@@ -1574,6 +1580,8 @@ SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
 SET random_page_cost = 4
 SET cpu_operator_cost = 0.0025
+SET cpu_index_tuple_cost = 0.005
+SET cpu_tuple_cost = 0.01
 AS $$
 DECLARE
   v_status accs_profile_status;
@@ -1728,6 +1736,8 @@ SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
 SET random_page_cost = 4
 SET cpu_operator_cost = 0.0025
+SET cpu_index_tuple_cost = 0.005
+SET cpu_tuple_cost = 0.01
 AS $$
 DECLARE
   v_profile public.agent_accs_profile%ROWTYPE;
@@ -1815,6 +1825,8 @@ SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
 SET random_page_cost = 4
 SET cpu_operator_cost = 0.0025
+SET cpu_index_tuple_cost = 0.005
+SET cpu_tuple_cost = 0.01
 AS $$
 DECLARE
   v_profile public.agent_accs_profile%ROWTYPE;
@@ -1854,6 +1866,8 @@ SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
 SET random_page_cost = 4
 SET cpu_operator_cost = 0.0025
+SET cpu_index_tuple_cost = 0.005
+SET cpu_tuple_cost = 0.01
 AS $$
 DECLARE
   v_existing TEXT;
@@ -1996,6 +2010,8 @@ SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
 SET random_page_cost = 4
 SET cpu_operator_cost = 0.0025
+SET cpu_index_tuple_cost = 0.005
+SET cpu_tuple_cost = 0.01
 AS $$
 DECLARE
   v_profile public.agent_accs_profile%ROWTYPE;
@@ -2151,6 +2167,8 @@ SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
 SET random_page_cost = 4
 SET cpu_operator_cost = 0.0025
+SET cpu_index_tuple_cost = 0.005
+SET cpu_tuple_cost = 0.01
 AS $$
 DECLARE
   v_row public.agent_accs_synopsis%ROWTYPE;
@@ -2615,6 +2633,8 @@ SET enable_bitmapscan = on
 SET enable_indexonlyscan = on
 SET random_page_cost = 4
 SET cpu_operator_cost = 0.0025
+SET cpu_index_tuple_cost = 0.005
+SET cpu_tuple_cost = 0.01
 AS $$
 DECLARE
   v_hash TEXT;
@@ -2698,7 +2718,9 @@ a different digest. A 32-bit hash shared with another account's day
 is not that account's lock. A session that turns index scans off, or
 that prices a sequential page at zero, is not a different tally.
 A session that prices a random page or an operator at the top of the
-real range is not a different tally either. Projection still reads
+real range is not a different tally either. A session that prices an
+index tuple or a heap tuple at the top of the real range is not a
+different tally either. Projection still reads
 one sealed card by primary key. The rollup for another account stays `TENANT SCOPE
 REJECTED`. The rollup for this account stays the stored admitted,
 refused, and omitted tallies. An evidence row another account tried
@@ -2935,11 +2957,16 @@ neighbor's board query.
   and the planner uses `agent_accs_card_id_idx`, whose condition is
   only `account_id`. That walk still visits every sealed card for the
   account. The functions that read a stored row set `enable_seqscan`
-  off, turn index scans back on, and pin `random_page_cost` to 4 and
-  `cpu_operator_cost` to 0.0025 for that call. The tradeoff is planner
-  flexibility against neighbor latency: the session cannot retune that
-  lookup, and the call does not walk a board while it holds the
-  tenant-day lock. The tallies stay the stored tallies.
+  off, turn index scans back on, and pin `random_page_cost` to 4,
+  `cpu_operator_cost` to 0.0025, `cpu_index_tuple_cost` to 0.005, and
+  `cpu_tuple_cost` to 0.01 for that call. On 200 sealed cards, either
+  tuple cost at `1.79769e+308` still plans `agent_accs_card_id_idx`
+  by `account_id` only. Pinning one of those tuple costs does not keep
+  the primary key while the other stays at the top of the real range.
+  The tradeoff is planner flexibility against neighbor latency: the
+  session cannot retune that lookup, and the call does not walk a
+  board while it holds the tenant-day lock. The tallies stay the
+  stored tallies.
 
 ## 15. Performance check for boards with 1M+ rows
 
@@ -2958,14 +2985,19 @@ rows it walks the board while the tenant-day lock is held.
 `project_agent_accs_card` and the other functions that read a stored
 row set `enable_seqscan` off and set `enable_indexscan`,
 `enable_bitmapscan`, and `enable_indexonlyscan` on for the call. They
-also pin `random_page_cost` to 4 and `cpu_operator_cost` to 0.0025.
-On four sealed cards, either cost at `1.79769e+308` plans an index
-scan of `agent_accs_card_id_idx` with `Index Cond: (account_id = 101)`
-and removes the other three rows in the filter. At 1,000,000 cards
-for that account it walks the board while the tenant-day lock is
-held. With the two costs pinned, the same lookup is an index scan on
-`agent_accs_sealed_card_pkey`. The session's planner flags and costs
-are restored when the call returns. The tradeoff is plan flexibility
+also pin `random_page_cost` to 4, `cpu_operator_cost` to 0.0025,
+`cpu_index_tuple_cost` to 0.005, and `cpu_tuple_cost` to 0.01.
+On four sealed cards, `random_page_cost` or `cpu_operator_cost` at
+`1.79769e+308` plans an index scan of `agent_accs_card_id_idx` with
+`Index Cond: (account_id = 101)` and removes the other three rows in
+the filter. On 200 sealed cards, `cpu_index_tuple_cost` or
+`cpu_tuple_cost` at `1.79769e+308` plans that same account-only index
+scan. Pinning only one of those tuple costs still leaves the account
+index when the other cost stays at the top of the real range. At
+1,000,000 cards for that account it walks the board while the
+tenant-day lock is held. With the four costs pinned, the same lookup
+is an index scan on `agent_accs_sealed_card_pkey`. The session's
+planner flags and costs are restored when the call returns. The tradeoff is plan flexibility
 versus neighbor latency: an operator cannot retune this lookup from
 the session, and a neighbor's card pages stay out of the scan. The
 agent still perceives the stored admitted, refused, and omitted
@@ -3056,6 +3088,7 @@ digest still matches, including `published_at` and the copied
 | Session `DateStyle` is `German`, `SQL`, or `Postgres` | the ISO day still forms the digest, the audit ticket, and the tenant-day lock |
 | Session turns index scans off, or sets `seq_page_cost` to zero | the primary-key read stays an index scan |
 | Session sets `random_page_cost` or `cpu_operator_cost` to the top of the real range | the sealed-card read stays on `agent_accs_sealed_card_pkey` |
+| Session sets `cpu_index_tuple_cost` or `cpu_tuple_cost` to the top of the real range | the sealed-card read stays on `agent_accs_sealed_card_pkey` |
 | Card enables a fact body, tool, packet scan, trusted key, or nested expiry | `UNSAFE CARD REJECTED` or `TRUSTED ENROLLMENT REJECTED` |
 | Card access path is a board scan | `FULL SCAN REJECTED` |
 | Reader or consumer is a synopsis steward | `SECOND READER REJECTED` |
@@ -3560,6 +3593,16 @@ call. Projecting one admitted card still returns `ADMITTED`. The
 stored rollup stays admitted 2, refused 1, omitted 1. That read is
 the primary key. It does not scan a board. A same-tenant card insert
 on a day that is not `COMPLETE` still commits.
+Reviewed 2026-12-16: on 200 sealed cards, `cpu_index_tuple_cost` or
+`cpu_tuple_cost` at `1.79769e+308` plans `agent_accs_card_id_idx` by
+`account_id` only. Pinning one of those costs does not keep the
+primary key while the other stays at the top of the real range. The
+functions that read a stored row pin `cpu_index_tuple_cost` to 0.005
+and `cpu_tuple_cost` to 0.01 for the call. Projecting one admitted
+card still returns `ADMITTED`. The stored rollup stays admitted 2,
+refused 1, omitted 1. That read is the primary key. It does not scan
+a board. A same-tenant card insert on a day that is not `COMPLETE`
+still commits.
 This contract does
 not add a table, a GraphQL field, or a plane to answer it. The engine
 remains deterministic, tenant scoped, and unwilling to scan a 1M-row
