@@ -458,7 +458,21 @@ SCOPE REJECTED` before that comparison. An update whose old or new
 before that comparison. The check is the session setting. It does not
 read a profile, a card, or a board. A same-tenant insert still
 commits, and a second row may repeat `principal_id`. A same-tenant
-digest edit still commits. An
+digest edit still commits. Reviewed 2026-12-20 without a version
+bump. Deleting an evidence row asks which profiles cite that
+`(account_id, evidence_id)`. The profile primary key is
+`(account_id, profile_id, profile_version)`, so that question was a
+sequential scan of `agent_accs_profile`. On an account with 1M
+profile versions the scan reads every profile page. With sequential
+scans disabled it becomes a bitmap walk of
+`agent_accs_profile_status_idx` on `account_id` alone.
+`agent_accs_profile_evidence_idx` keeps the check on an index-only
+scan of `(account_id, evidence_id)`. The extra index is written when
+a profile row is inserted. A same-tenant delete of an uncited row
+still removes it. A cited row still fails the profile foreign key.
+The agent still perceives the evidence row by its primary key and
+its principal, or the absence of that row after the delete. The
+index is not a tally and not a new fact. An
 embedding of that profile stores the same definition hash. A different
 hash is `DEFINITION HASH REJECTED` on insert and on update. The
 comparison reads the profile by primary key. It does not scan a board.
@@ -2358,6 +2372,10 @@ CREATE INDEX agent_accs_profile_status_idx ON agent_accs_profile (
   account_id,
   status
 );
+CREATE INDEX agent_accs_profile_evidence_idx ON agent_accs_profile (
+  account_id,
+  evidence_id
+);
 CREATE INDEX agent_accs_ledger_card_idx ON agent_accs_projection_ledger (
   account_id,
   ack_hold_card_id
@@ -2837,7 +2855,11 @@ neighbor's board query.
   repeats `principal_id`. A same-tenant principal rewrite stays
   `EVIDENCE IMMUTABLE`. A same-tenant digest edit still commits. A
   same-tenant `created_at` touch still commits. A delete of the
-  session account's own uncited row still removes it. Truncate still
+  session account's own uncited row still removes it. That delete
+  checks `agent_accs_profile_evidence_idx` for a citing profile. The
+  index condition is `account_id` and `evidence_id`. It does not walk
+  the profile primary key and it does not walk
+  `agent_accs_profile_status_idx`. Truncate still
   raises `APPROVED PROFILE IMMUTABLE`.
   A procedure insert does the same comparison before it checks delete,
   truncate, or a key change. A procedure update compares the old
