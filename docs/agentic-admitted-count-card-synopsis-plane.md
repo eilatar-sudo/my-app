@@ -472,7 +472,33 @@ a profile row is inserted. A same-tenant delete of an uncited row
 still removes it. A cited row still fails the profile foreign key.
 The agent still perceives the evidence row by its primary key and
 its principal, or the absence of that row after the delete. The
-index is not a tally and not a new fact. An
+index is not a tally and not a new fact. Reviewed 2026-12-21 without
+a version bump. Inserting a profile asks whether that
+`(account_id, evidence_id)` exists. The evidence primary key answers
+it. `random_page_cost` or `cpu_operator_cost` at the top of the real
+range, with sequential scans left on, makes that foreign-key check a
+sequential scan of `agent_accs_authorization_evidence`. On 4000
+evidence rows that check read 8002000 tuples and did not use the
+evidence primary key. With sequential scans disabled, the same
+overflow uses `agent_accs_evidence_principal_idx` on `account_id`
+alone. A session insert and an embedding insert ask the same question
+of `agent_accs_profile`. With sequential scans disabled and those
+costs overflowed, the check uses `agent_accs_profile_evidence_idx` on
+`account_id` alone. The ten stored-row readers already pin those
+costs for their own statements. The foreign-key check runs after the
+protect trigger returns, so that pin does not cover it.
+`accs_pin_point_lookup` sets the same eight pins with `set_config`
+for the rest of the statement. It does not use a `SET` clause,
+because a `SET` clause restores the session cost before the check.
+The trigger name sorts after the protect trigger, so a foreign
+account is still rejected before the pin. A same-tenant profile
+insert, session insert, and embedding insert still commit. After the
+statement commits, `random_page_cost` and `enable_seqscan` are the
+values the session set. The pins are not added to
+`bump_agent_accs_day_counter`. The evidence index stays. This is not
+an evidence delete trigger and not a profile delete trigger. The
+agent still perceives the evidence row and the profile row by primary
+key. An
 embedding of that profile stores the same definition hash. A different
 hash is `DEFINITION HASH REJECTED` on insert and on update. The
 comparison reads the profile by primary key. It does not scan a board.
@@ -1824,6 +1850,31 @@ CREATE TRIGGER protect_agent_accs_session_statement
   BEFORE TRUNCATE ON agent_accs_session
   FOR EACH STATEMENT EXECUTE FUNCTION protect_agent_accs_session();
 
+CREATE FUNCTION accs_pin_point_lookup()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  PERFORM pg_catalog.set_config('enable_seqscan', 'off', true);
+  PERFORM pg_catalog.set_config('enable_indexscan', 'on', true);
+  PERFORM pg_catalog.set_config('enable_bitmapscan', 'on', true);
+  PERFORM pg_catalog.set_config('enable_indexonlyscan', 'on', true);
+  PERFORM pg_catalog.set_config('random_page_cost', '4', true);
+  PERFORM pg_catalog.set_config('cpu_operator_cost', '0.0025', true);
+  PERFORM pg_catalog.set_config('cpu_index_tuple_cost', '0.005', true);
+  PERFORM pg_catalog.set_config('cpu_tuple_cost', '0.01', true);
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER zz_pin_agent_accs_profile_fk
+  BEFORE INSERT OR UPDATE ON agent_accs_profile
+  FOR EACH ROW EXECUTE FUNCTION accs_pin_point_lookup();
+
+CREATE TRIGGER zz_pin_agent_accs_session_fk
+  BEFORE INSERT OR UPDATE ON agent_accs_session
+  FOR EACH ROW EXECUTE FUNCTION accs_pin_point_lookup();
+
 CREATE FUNCTION open_agent_accs_session(
   p_account_id BIGINT,
   p_session_id UUID,
@@ -2685,6 +2736,10 @@ $$;
 CREATE TRIGGER protect_agent_accs_profile_embedding_row
   BEFORE INSERT OR UPDATE OR DELETE ON agent_accs_profile_embedding
   FOR EACH ROW EXECUTE FUNCTION protect_agent_accs_profile_embedding();
+
+CREATE TRIGGER zz_pin_agent_accs_profile_embedding_fk
+  BEFORE INSERT OR UPDATE ON agent_accs_profile_embedding
+  FOR EACH ROW EXECUTE FUNCTION accs_pin_point_lookup();
 ```
 
 An embedding hit returns a profile id. The caller still opens a
@@ -2694,6 +2749,9 @@ profile's hash, not a second definition. Insert and update read that
 profile by `(account_id, profile_id, profile_version)` and raise
 `DEFINITION HASH REJECTED` when the hashes differ. That read is the
 primary key. It does not scan a board and it does not count cards.
+`zz_pin_agent_accs_profile_embedding_fk` then pins the foreign-key
+check that follows, so an overflowed `random_page_cost` does not walk
+`agent_accs_profile_evidence_idx` by `account_id` alone.
 A hit therefore returns a profile id with the hash approval already
 accepted. The tag vector can still change. Deleting the row removes
 the hit. It does not store a rejected hash. An insert, update, or
