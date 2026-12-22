@@ -93,7 +93,38 @@ session setting. It does not read a card or a board. Update, delete,
 and truncate stay `PROJECTION LEDGER IMMUTABLE`. A hand-set
 `accs.projecting` insert for the session account still commits. The
 neighbor's project still returns that card's bucket, and the day can
-publish `COMPLETE`. Reviewed 2026-11-15 without a version bump. An
+publish `COMPLETE`. Reviewed 2026-12-22 without a version bump.
+Inserting a projection-ledger row asks whether that
+`(account_id, utc_day, consumer_principal_id)` exists on
+`agent_accs_sealed_card`. The sealed-card primary key answers it.
+The tradeoff is one statement-local planner pin against reading every
+sealed-card page, including a neighbor's, while the insert holds the
+row. The protect trigger does not pin planner costs, and the
+foreign-key check runs after that trigger returns.
+`random_page_cost` or `cpu_operator_cost` at `1.79769e+308`, with
+sequential scans left on, makes that check a sequential scan. On 8000
+sealed cards, 4000 in the session account and 4000 in the neighbor
+account, that scan removed 7999 rows. The foreign-key check does not
+apply row security, so the neighbor's cards are in that scan.
+`cpu_tuple_cost` or `cpu_index_tuple_cost` at that same top, with
+sequential scans left on, was also a sequential scan of those 8000
+rows. With sequential scans disabled, `random_page_cost` at that top
+uses `agent_accs_card_id_idx` on `account_id` only and removed 3999
+rows of the session account. At 1,000,000 cards that walk reads every
+sealed card for the account. `zz_pin_agent_accs_projection_ledger_fk`
+calls `accs_pin_point_lookup` for the rest of the statement. It does
+not use a `SET` clause. The trigger name sorts after
+`protect_agent_accs_projection_ledger_row`, so a foreign account is
+still `TENANT SCOPE REJECTED` before the pin. It does not fire on
+delete. It does not read the card to reject the insert. A hand-set
+`accs.projecting` insert for the session account still commits. After
+the statement commits, `random_page_cost` and `enable_seqscan` are the
+values the session set. With the eight pins, the same check is an
+index scan on `agent_accs_sealed_card_pkey` and removes no extra row.
+The agent still perceives that sealed card by its primary key. The
+pins are not added to `bump_agent_accs_day_counter`. This is not an
+evidence delete trigger and not a profile delete trigger. Reviewed
+2026-11-15 without a version bump. An
 audit insert whose `account_id` disagrees with `app.account_id` is
 `TENANT SCOPE REJECTED` before the trigger checks `accs.auditing`,
 locks the chain, or reads the tip. The check is the session setting.
@@ -1875,6 +1906,10 @@ CREATE TRIGGER zz_pin_agent_accs_session_fk
   BEFORE INSERT OR UPDATE ON agent_accs_session
   FOR EACH ROW EXECUTE FUNCTION accs_pin_point_lookup();
 
+CREATE TRIGGER zz_pin_agent_accs_projection_ledger_fk
+  BEFORE INSERT OR UPDATE ON agent_accs_projection_ledger
+  FOR EACH ROW EXECUTE FUNCTION accs_pin_point_lookup();
+
 CREATE FUNCTION open_agent_accs_session(
   p_account_id BIGINT,
   p_session_id UUID,
@@ -3081,7 +3116,14 @@ planner flags and costs are restored when the call returns. The tradeoff is plan
 versus neighbor latency: an operator cannot retune this lookup from
 the session, and a neighbor's card pages stay out of the scan. The
 agent still perceives the stored admitted, refused, and omitted
-tallies.
+tallies. A direct projection-ledger insert asks the same primary key
+after its protect trigger has returned. Without
+`zz_pin_agent_accs_projection_ledger_fk`, `random_page_cost` at
+`1.79769e+308` with sequential scans left on reads every sealed card,
+including a neighbor's, because that foreign-key check does not apply
+row security. The pin keeps that check on
+`agent_accs_sealed_card_pkey`. A hand-set `accs.projecting` insert for
+the session account still commits.
 
 The card table can grow with consumers. The publish path never walks
 it and never issues `COUNT` against it. The tenant-day gate is an
