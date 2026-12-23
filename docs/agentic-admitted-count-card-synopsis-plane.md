@@ -213,6 +213,36 @@ same-tenant `created_at` touch still commits. A same-tenant revoke
 still commits. Delete of a draft on the session account still removes
 it. Delete of another account's approved profile stays `APPROVED
 PROFILE IMMUTABLE`. Truncate stays `APPROVED PROFILE IMMUTABLE`.
+Reviewed 2026-12-23 without a version bump. Deleting a draft profile
+asks whether a session or an embedding cites that `(account_id,
+profile_id, profile_version)`. The session primary key is
+`(account_id, session_id)`. `agent_accs_session_profile_idx` answers
+the session question, and the embedding primary key answers the
+embedding question. `random_page_cost`, `cpu_operator_cost`,
+`cpu_tuple_cost`, or `cpu_index_tuple_cost` at `1.79769e+308`, with
+sequential scans left on, makes each foreign-key check a sequential
+scan. On 8000 sessions and 8000 embeddings, 4000 in the session
+account and 4000 in the neighbor account, each scan removed 8000
+rows. The foreign-key check does not apply row security, so the
+neighbor's rows are in that scan. At 1,000,000 sessions that walk
+reads every session. With sequential scans disabled, those same costs
+use `agent_accs_session_profile_idx` and
+`agent_accs_profile_embedding_pkey` on all three key columns. The
+protect trigger's draft-delete path sets the same eight pins with
+`set_config` for the rest of the statement, after `APPROVED PROFILE
+IMMUTABLE` would have been raised. It does not use a `SET` clause,
+because a `SET` clause restores the session cost before the check.
+It does not add a profile delete trigger, and it does not fire
+`zz_pin_agent_accs_profile_fk` on delete, because that function
+returns `NEW` and a before-delete trigger that returns null skips the
+row. It does not add a tenant check. It does not read a session or an
+embedding to reject the delete. A same-tenant delete of an uncited
+draft still removes the row. A cited draft still fails the session or
+embedding foreign key. After the statement commits, `random_page_cost`
+and `enable_seqscan` are the values the session set. The pins are not
+added to `bump_agent_accs_day_counter`. `accs_pin_point_lookup` still
+has no `SET` clause. The evidence index stays. This is not an evidence
+delete trigger.
 Reviewed 2026-11-27 without a version bump. A session insert, update,
 or delete whose `account_id` disagrees with `app.account_id` is
 `TENANT SCOPE REJECTED` before the profile foreign key. On update the
@@ -477,6 +507,36 @@ same-tenant `created_at` touch still commits. A same-tenant revoke
 still commits. Delete of a draft on the session account still removes
 it. Delete of another account's approved profile stays `APPROVED
 PROFILE IMMUTABLE`. Truncate stays `APPROVED PROFILE IMMUTABLE`.
+Reviewed 2026-12-23 without a version bump. Deleting a draft profile
+asks whether a session or an embedding cites that `(account_id,
+profile_id, profile_version)`. The session primary key is
+`(account_id, session_id)`. `agent_accs_session_profile_idx` answers
+the session question, and the embedding primary key answers the
+embedding question. `random_page_cost`, `cpu_operator_cost`,
+`cpu_tuple_cost`, or `cpu_index_tuple_cost` at `1.79769e+308`, with
+sequential scans left on, makes each foreign-key check a sequential
+scan. On 8000 sessions and 8000 embeddings, 4000 in the session
+account and 4000 in the neighbor account, each scan removed 8000
+rows. The foreign-key check does not apply row security, so the
+neighbor's rows are in that scan. At 1,000,000 sessions that walk
+reads every session. With sequential scans disabled, those same costs
+use `agent_accs_session_profile_idx` and
+`agent_accs_profile_embedding_pkey` on all three key columns. The
+protect trigger's draft-delete path sets the same eight pins with
+`set_config` for the rest of the statement, after `APPROVED PROFILE
+IMMUTABLE` would have been raised. It does not use a `SET` clause,
+because a `SET` clause restores the session cost before the check.
+It does not add a profile delete trigger, and it does not fire
+`zz_pin_agent_accs_profile_fk` on delete, because that function
+returns `NEW` and a before-delete trigger that returns null skips the
+row. It does not add a tenant check. It does not read a session or an
+embedding to reject the delete. A same-tenant delete of an uncited
+draft still removes the row. A cited draft still fails the session or
+embedding foreign key. After the statement commits, `random_page_cost`
+and `enable_seqscan` are the values the session set. The pins are not
+added to `bump_agent_accs_day_counter`. `accs_pin_point_lookup` still
+has no `SET` clause. The evidence index stays. This is not an evidence
+delete trigger.
 The evidence row a profile cites keeps
 the `principal_id` recorded at insert. Changing that principal is
 `EVIDENCE IMMUTABLE`, so an approved profile cannot be left citing a
@@ -1333,6 +1393,14 @@ BEGIN
     IF OLD.status <> 'DRAFT' THEN
       RAISE EXCEPTION 'APPROVED PROFILE IMMUTABLE';
     END IF;
+    PERFORM pg_catalog.set_config('enable_seqscan', 'off', true);
+    PERFORM pg_catalog.set_config('enable_indexscan', 'on', true);
+    PERFORM pg_catalog.set_config('enable_bitmapscan', 'on', true);
+    PERFORM pg_catalog.set_config('enable_indexonlyscan', 'on', true);
+    PERFORM pg_catalog.set_config('random_page_cost', '4', true);
+    PERFORM pg_catalog.set_config('cpu_operator_cost', '0.0025', true);
+    PERFORM pg_catalog.set_config('cpu_index_tuple_cost', '0.005', true);
+    PERFORM pg_catalog.set_config('cpu_tuple_cost', '0.01', true);
     RETURN OLD;
   END IF;
   IF TG_OP = 'INSERT' AND NEW.status <> 'DRAFT' THEN
@@ -2840,7 +2908,9 @@ A tag is not an authorization decision. Operators may read that gap
 from `agent_accs_day_counter` by primary key. The perception card
 must not copy it into a tally. The profile id behind that card is the
 approved row that account stored. A draft another account tried to
-plant is not a profile id the agent can read. The insert check is the
+plant is not a profile id the agent can read. A deleted uncited draft
+is the absence of that profile id. The child checks do not hand the
+agent a neighbor session or a neighbor embedding. The insert check is the
 session setting. It does not read a card or a board. The session
 budget behind a projection is the budget that account opened. A
 budget another account rewrote, a status it sealed, and a session it
@@ -2975,7 +3045,9 @@ neighbor's board query.
   same-tenant insert that is already `APPROVED` stays `PROFILE MUST
   START DRAFT`. A same-tenant direct `DRAFT` to `APPROVED` update
   still commits. Delete of a draft on the session account still
-  removes it. Truncate stays `APPROVED PROFILE IMMUTABLE`. The check
+  removes it. That delete pins the session and embedding foreign-key
+  checks onto `agent_accs_session_profile_idx` and
+  `agent_accs_profile_embedding_pkey`. Truncate stays `APPROVED PROFILE IMMUTABLE`. The check
   is the session setting. It does not read a profile, a card, or a
   board. A profile update compares the old account before the status
   transition. A neighbor-authored draft approval, an `approved_at`
@@ -3123,7 +3195,16 @@ after its protect trigger has returned. Without
 including a neighbor's, because that foreign-key check does not apply
 row security. The pin keeps that check on
 `agent_accs_sealed_card_pkey`. A hand-set `accs.projecting` insert for
-the session account still commits.
+the session account still commits. Deleting a draft profile asks
+`agent_accs_session` and `agent_accs_profile_embedding` for that
+profile key after the immutability check has returned. Without the
+eight `set_config` pins on that draft-delete path, `random_page_cost`
+at `1.79769e+308` with sequential scans left on reads every session
+and every embedding, including a neighbor's, because those
+foreign-key checks do not apply row security. The pins keep the
+session check on `agent_accs_session_profile_idx` and the embedding
+check on `agent_accs_profile_embedding_pkey`. A same-tenant delete of
+an uncited draft still removes the row.
 
 The card table can grow with consumers. The publish path never walks
 it and never issues `COUNT` against it. The tenant-day gate is an
@@ -3211,6 +3292,7 @@ digest still matches, including `published_at` and the copied
 | Session turns index scans off, or sets `seq_page_cost` to zero | the primary-key read stays an index scan |
 | Session sets `random_page_cost` or `cpu_operator_cost` to the top of the real range | the sealed-card read stays on `agent_accs_sealed_card_pkey` |
 | Session sets `cpu_index_tuple_cost` or `cpu_tuple_cost` to the top of the real range | the sealed-card read stays on `agent_accs_sealed_card_pkey` |
+| Draft profile delete while a page, operator, index-tuple, or heap-tuple cost is at the top of the real range and sequential scans are left on | the session and embedding checks stay on `agent_accs_session_profile_idx` and `agent_accs_profile_embedding_pkey` |
 | Card enables a fact body, tool, packet scan, trusted key, or nested expiry | `UNSAFE CARD REJECTED` or `TRUSTED ENROLLMENT REJECTED` |
 | Card access path is a board scan | `FULL SCAN REJECTED` |
 | Reader or consumer is a synopsis steward | `SECOND READER REJECTED` |
@@ -3413,7 +3495,8 @@ lookup.
   same-tenant insert that is already `APPROVED` stays `PROFILE MUST
   START DRAFT`. A same-tenant direct   `DRAFT` to `APPROVED` update
   still commits. Delete of a draft on the session account still
-  removes it. Truncate stays `APPROVED PROFILE IMMUTABLE`.
+  removes it, and the child checks stay on the session profile index
+  and the embedding primary key. Truncate stays `APPROVED PROFILE IMMUTABLE`.
 - A profile update for another account is `TENANT SCOPE REJECTED`
   before the trigger checks the status transition. The neighbor's
   stored definition hash, `approved_at`, `created_at`, and status stay
