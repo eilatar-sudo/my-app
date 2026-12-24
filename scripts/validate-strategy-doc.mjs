@@ -3343,10 +3343,12 @@ try {
       evidenceScopeAt < evidenceImmutableAt &&
       evidenceOldScopeAt < evidenceImmutableAt &&
       !evidenceProtectBody.includes("FROM agent_accs_") &&
+      evidenceProtectBody.indexOf("set_config") > evidenceImmutableAt &&
+      evidenceProtectBody.includes("RETURN OLD") &&
       evidenceTriggerDef.includes("INSERT") &&
       evidenceTriggerDef.includes("UPDATE") &&
-      !evidenceTriggerDef.includes("DELETE"),
-    "evidence trigger must reject a foreign account before the principal check",
+      evidenceTriggerDef.includes("DELETE"),
+    "evidence trigger must reject a foreign account before the principal check and pin a key change",
   );
   const neighborEvidenceBefore = await database.query(`
     SELECT principal_id, evidence_digest, count(*)::int AS n
@@ -5622,6 +5624,242 @@ try {
     RESET cpu_operator_cost;
     RESET cpu_index_tuple_cost;
     RESET cpu_tuple_cost;
+  `);
+
+  const evidenceProfileCount = 200;
+  for (const account of [101, 202]) {
+    await database.exec(`SELECT set_config('app.account_id', '${account}', false)`);
+    await database.exec(`
+      INSERT INTO agent_accs_authorization_evidence (
+        account_id, evidence_id, principal_id, evidence_digest, created_at
+      )
+      SELECT
+        ${account},
+        ('a2400000-0000-4000-8000-' || lpad((${account} * 1000 + g)::text, 12, '0'))::uuid,
+        'principal:operator-${account}',
+        repeat('a', 32),
+        TIMESTAMPTZ '2026-12-24 00:00:00+00'
+      FROM generate_series(1, ${evidenceProfileCount}) AS g
+    `);
+    await database.exec(`
+      INSERT INTO agent_accs_profile (
+        account_id, profile_id, profile_version, status, definition_hash,
+        max_cards_per_day, budget_project_units, synopsis_steward_a,
+        synopsis_steward_b, procedure_ref, evidence_id, created_at, approved_at
+      )
+      SELECT
+        ${account},
+        ('a2400000-0000-4000-8001-' || lpad((${account} * 1000 + g)::text, 12, '0'))::uuid,
+        1, 'DRAFT', repeat('b', 32), 100, 10,
+        'principal:accs-a', 'principal:accs-b',
+        'procedure:fold-admitted-count-card-day',
+        ('a2400000-0000-4000-8000-' || lpad((${account} * 1000 + g)::text, 12, '0'))::uuid,
+        TIMESTAMPTZ '2026-12-24 00:00:00+00', NULL
+      FROM generate_series(1, ${evidenceProfileCount}) AS g
+    `);
+  }
+  await database.exec("SELECT set_config('app.account_id', '101', false)");
+  await database.exec(`
+    INSERT INTO agent_accs_authorization_evidence (
+      account_id, evidence_id, principal_id, evidence_digest, created_at
+    ) VALUES (
+      101, 'a2400000-0000-4000-8000-0000000000aa', 'principal:operator-101',
+      repeat('c', 32), TIMESTAMPTZ '2026-12-24 00:00:00+00'
+    )
+  `);
+  await database.exec("ANALYZE agent_accs_profile");
+  await database.exec("ANALYZE agent_accs_authorization_evidence");
+  async function evidenceKeyScan(statement, locals) {
+    await database.exec("BEGIN");
+    await database.exec(`
+      SET LOCAL enable_seqscan = on;
+      SET LOCAL enable_indexscan = on;
+      SET LOCAL enable_bitmapscan = on;
+      SET LOCAL enable_indexonlyscan = on;
+      SET LOCAL random_page_cost = 4;
+      SET LOCAL cpu_operator_cost = 0.0025;
+      SET LOCAL cpu_index_tuple_cost = 0.005;
+      SET LOCAL cpu_tuple_cost = 0.01;
+    `);
+    for (const local of locals) {
+      await database.exec(`SET LOCAL ${local}`);
+    }
+    const before = await database.query(`
+      SELECT COALESCE(seq_tup_read, 0)::int AS seq_tup_read,
+             COALESCE(idx_scan, 0)::int AS idx_scan
+      FROM pg_stat_xact_user_tables
+      WHERE relname = 'agent_accs_profile'
+    `);
+    let error = null;
+    try {
+      await database.exec(statement);
+    } catch (caught) {
+      error = caught instanceof Error ? caught.message : String(caught);
+    }
+    const after = await database.query(`
+      SELECT COALESCE(seq_tup_read, 0)::int AS seq_tup_read,
+             COALESCE(idx_scan, 0)::int AS idx_scan
+      FROM pg_stat_xact_user_tables
+      WHERE relname = 'agent_accs_profile'
+    `);
+    const during = await database.query(`
+      SELECT current_setting('enable_seqscan') AS seqscan,
+             current_setting('random_page_cost') AS random_page_cost
+    `);
+    await database.exec("ROLLBACK");
+    return {
+      error,
+      seq: Number(after.rows[0]?.seq_tup_read ?? 0) - Number(before.rows[0]?.seq_tup_read ?? 0),
+      idx: Number(after.rows[0]?.idx_scan ?? 0) - Number(before.rows[0]?.idx_scan ?? 0),
+      during: during.rows[0],
+    };
+  }
+  const uncitedRekey = `
+    UPDATE agent_accs_authorization_evidence
+    SET evidence_id = 'a2400000-0000-4000-8000-0000000000bb'
+    WHERE account_id = 101
+      AND evidence_id = 'a2400000-0000-4000-8000-0000000000aa'
+  `;
+  const uncitedDelete = `
+    DELETE FROM agent_accs_authorization_evidence
+    WHERE account_id = 101
+      AND evidence_id = 'a2400000-0000-4000-8000-0000000000aa'
+  `;
+  const evidenceScans = [];
+  for (const cost of [
+    "random_page_cost",
+    "cpu_operator_cost",
+    "cpu_index_tuple_cost",
+    "cpu_tuple_cost",
+  ]) {
+    evidenceScans.push([
+      `rekey ${cost}`,
+      await evidenceKeyScan(uncitedRekey, [`${cost} = 1.79769e+308`]),
+    ]);
+    evidenceScans.push([
+      `delete ${cost}`,
+      await evidenceKeyScan(uncitedDelete, [`${cost} = 1.79769e+308`]),
+    ]);
+  }
+  evidenceScans.push([
+    "delete seqscan off",
+    await evidenceKeyScan(uncitedDelete, [
+      "enable_seqscan = off",
+      "random_page_cost = 1.79769e+308",
+    ]),
+  ]);
+  const digestScan = await evidenceKeyScan(
+    `
+      UPDATE agent_accs_authorization_evidence
+      SET evidence_digest = '${"d".repeat(32)}'
+      WHERE account_id = 101
+        AND evidence_id = 'a2400000-0000-4000-8000-0000000000aa'
+    `,
+    ["random_page_cost = 1.79769e+308"],
+  );
+  await database.exec(`
+    INSERT INTO agent_accs_authorization_evidence (
+      account_id, evidence_id, principal_id, evidence_digest, created_at
+    ) VALUES (
+      101, 'a2400000-0000-4000-8000-0000000000cc', 'principal:operator-101',
+      repeat('c', 32), TIMESTAMPTZ '2026-12-24 00:00:00+00'
+    );
+    INSERT INTO agent_accs_profile (
+      account_id, profile_id, profile_version, status, definition_hash,
+      max_cards_per_day, budget_project_units, synopsis_steward_a,
+      synopsis_steward_b, procedure_ref, evidence_id, created_at, approved_at
+    ) VALUES (
+      101, 'a2400000-0000-4000-8001-0000000000cc', 1, 'DRAFT',
+      '${"b".repeat(32)}', 100, 10,
+      'principal:accs-a', 'principal:accs-b',
+      'procedure:fold-admitted-count-card-day',
+      'a2400000-0000-4000-8000-0000000000cc',
+      TIMESTAMPTZ '2026-12-24 00:00:00+00', NULL
+    );
+  `);
+  await database.exec(`
+    SET enable_seqscan = on;
+    SET random_page_cost = 1.79769e+308;
+  `);
+  await expectRejection(
+    `
+      DELETE FROM agent_accs_authorization_evidence
+      WHERE account_id = 101
+        AND evidence_id = 'a2400000-0000-4000-8000-0000000000cc'
+    `,
+    "foreign key",
+  );
+  await database.exec(`
+    SET enable_seqscan = on;
+    SET random_page_cost = 1.79769e+308;
+  `);
+  await database.exec("BEGIN");
+  const pinnedBefore = await database.query(`
+    SELECT COALESCE(seq_tup_read, 0)::int AS seq_tup_read,
+           COALESCE(idx_scan, 0)::int AS idx_scan
+    FROM pg_stat_xact_user_tables
+    WHERE relname = 'agent_accs_profile'
+  `);
+  await database.exec(uncitedDelete);
+  const pinnedDuring = await database.query(`
+    SELECT current_setting('enable_seqscan') AS seqscan,
+           current_setting('random_page_cost') AS random_page_cost,
+           COALESCE((
+             SELECT seq_tup_read::int
+             FROM pg_stat_xact_user_tables
+             WHERE relname = 'agent_accs_profile'
+           ), 0) AS seq_tup_read,
+           COALESCE((
+             SELECT idx_scan::int
+             FROM pg_stat_xact_user_tables
+             WHERE relname = 'agent_accs_profile'
+           ), 0) AS idx_scan
+  `);
+  await database.exec("COMMIT");
+  const pinnedAfter = await database.query(`
+    SELECT current_setting('enable_seqscan') AS seqscan,
+           current_setting('random_page_cost') AS random_page_cost
+  `);
+  const neighborProfiles = await database.query(`
+    SELECT set_config('app.account_id', '202', false) AS account_id
+  `);
+  const neighborKept = await database.query(
+    "SELECT count(*)::int AS n FROM agent_accs_profile WHERE account_id = 202 AND profile_id::text LIKE 'a2400000-0000-4000-8001-%'",
+  );
+  await database.exec("SELECT set_config('app.account_id', '101', false)");
+  const rekeyLeft = await database.query(`
+    SELECT count(*)::int AS n
+    FROM agent_accs_authorization_evidence
+    WHERE evidence_id = 'a2400000-0000-4000-8000-0000000000aa'
+  `);
+  assert(
+    evidenceScans.every(([, scan]) => scan.error === null && scan.seq === 0 && scan.idx >= 1 && scan.during?.seqscan === "off" && scan.during?.random_page_cost === "4") &&
+      digestScan.error === null &&
+      digestScan.seq === 0 &&
+      digestScan.idx === 0 &&
+      digestScan.during?.seqscan === "on" &&
+      digestScan.during?.random_page_cost === "1.79769e+308" &&
+      Number(pinnedDuring.rows[0]?.seq_tup_read) - Number(pinnedBefore.rows[0]?.seq_tup_read) === 0 &&
+      Number(pinnedDuring.rows[0]?.idx_scan) - Number(pinnedBefore.rows[0]?.idx_scan) >= 1 &&
+      pinnedDuring.rows[0]?.seqscan === "off" &&
+      pinnedDuring.rows[0]?.random_page_cost === "4" &&
+      pinnedAfter.rows[0]?.seqscan === "on" &&
+      pinnedAfter.rows[0]?.random_page_cost === "1.79769e+308" &&
+      Number(neighborKept.rows[0]?.n) === evidenceProfileCount &&
+      Number(rekeyLeft.rows[0]?.n) === 0 &&
+      neighborProfiles.rows.length === 1,
+    `evidence key check walked profiles: ${JSON.stringify({
+      scans: evidenceScans.map(([label, scan]) => ({ label, ...scan })),
+      digest: digestScan,
+      during: pinnedDuring.rows[0],
+      after: pinnedAfter.rows[0],
+      neighbor: neighborKept.rows[0],
+      deleted: rekeyLeft.rows[0],
+    })}`,
+  );
+  await database.exec(`
+    RESET enable_seqscan;
+    RESET random_page_cost;
   `);
 
   console.log(

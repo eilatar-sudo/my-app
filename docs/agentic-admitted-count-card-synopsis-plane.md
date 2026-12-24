@@ -558,13 +558,43 @@ profile versions the scan reads every profile page. With sequential
 scans disabled it becomes a bitmap walk of
 `agent_accs_profile_status_idx` on `account_id` alone.
 `agent_accs_profile_evidence_idx` keeps the check on an index-only
-scan of `(account_id, evidence_id)`. The extra index is written when
-a profile row is inserted. A same-tenant delete of an uncited row
-still removes it. A cited row still fails the profile foreign key.
-The agent still perceives the evidence row by its primary key and
-its principal, or the absence of that row after the delete. The
-index is not a tally and not a new fact. Reviewed 2026-12-21 without
-a version bump. Inserting a profile asks whether that
+scan of `(account_id, evidence_id)` at the default page cost. The
+extra index is written when a profile row is inserted. A same-tenant
+delete of an uncited row still removes it. A cited row still fails
+the profile foreign key. The agent still perceives the evidence row
+by its primary key and its principal, or the absence of that row
+after the delete. The index is not a tally and not a new fact.
+Reviewed 2026-12-24 without a version bump. Deleting an evidence row,
+or changing its `evidence_id`, asks that same citing-profile
+question after the trigger returns. `random_page_cost`,
+`cpu_operator_cost`, `cpu_tuple_cost`, or `cpu_index_tuple_cost` at
+`1.79769e+308`, with sequential scans left on, makes the check a
+sequential scan of `agent_accs_profile`. On 8000 profiles, 4000 in
+the session account and 4000 in the neighbor account, that scan
+removed 8000 rows. The foreign-key check does not apply row
+security, so the neighbor's profiles are in that scan. At 1,000,000
+profiles that walk reads every profile. With sequential scans
+disabled, `random_page_cost` at that top still chooses the sequential
+scan for the delete: a disabled sequential scan is cheaper than an
+index scan whose page cost is at the top of the real range. The
+protect trigger sets the same eight pins with `set_config` for the
+rest of the statement, on delete and on an update that changes
+`evidence_id` or `account_id`, after `TENANT SCOPE REJECTED` or
+`EVIDENCE IMMUTABLE` would have been raised. It does not use a `SET`
+clause, because a `SET` clause restores the session cost before the
+check. It does not read a profile to reject the delete or the rekey.
+It does not add a tenant check on delete. A same-tenant delete of an
+uncited row still removes it. A same-tenant `evidence_id` change of
+an uncited row still commits. A cited row still fails the profile
+foreign key. A digest edit and a `created_at` touch still commit and
+do not pin. After the statement commits, `random_page_cost` and
+`enable_seqscan` are the values the session set. The pins are not
+added to `bump_agent_accs_day_counter`. `accs_pin_point_lookup` still
+has no `SET` clause. The evidence index stays. The agent still
+perceives the evidence row by its primary key, the
+new key after an uncited rekey, or the absence of that row after the
+delete. A neighbor profile is not part of that perception. Reviewed
+2026-12-21 without a version bump. Inserting a profile asks whether that
 `(account_id, evidence_id)` exists. The evidence primary key answers
 it. `random_page_cost` or `cpu_operator_cost` at the top of the real
 range, with sequential scans left on, makes that foreign-key check a
@@ -2466,12 +2496,32 @@ BEGIN
   IF TG_OP = 'UPDATE' AND OLD.principal_id IS DISTINCT FROM NEW.principal_id THEN
     RAISE EXCEPTION 'EVIDENCE IMMUTABLE';
   END IF;
+  IF TG_OP = 'DELETE'
+     OR (
+       TG_OP = 'UPDATE'
+       AND (
+         OLD.account_id IS DISTINCT FROM NEW.account_id
+         OR OLD.evidence_id IS DISTINCT FROM NEW.evidence_id
+       )
+     ) THEN
+    PERFORM pg_catalog.set_config('enable_seqscan', 'off', true);
+    PERFORM pg_catalog.set_config('enable_indexscan', 'on', true);
+    PERFORM pg_catalog.set_config('enable_bitmapscan', 'on', true);
+    PERFORM pg_catalog.set_config('enable_indexonlyscan', 'on', true);
+    PERFORM pg_catalog.set_config('random_page_cost', '4', true);
+    PERFORM pg_catalog.set_config('cpu_operator_cost', '0.0025', true);
+    PERFORM pg_catalog.set_config('cpu_index_tuple_cost', '0.005', true);
+    PERFORM pg_catalog.set_config('cpu_tuple_cost', '0.01', true);
+  END IF;
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
+  END IF;
   RETURN NEW;
 END;
 $$;
 
 CREATE TRIGGER protect_agent_accs_authorization_evidence_row
-  BEFORE INSERT OR UPDATE ON agent_accs_authorization_evidence
+  BEFORE INSERT OR UPDATE OR DELETE ON agent_accs_authorization_evidence
   FOR EACH ROW EXECUTE FUNCTION protect_agent_accs_authorization_evidence();
 
 CREATE FUNCTION protect_agent_accs_procedure()
@@ -3018,12 +3068,17 @@ neighbor's board query.
   repeats `principal_id`. A same-tenant principal rewrite stays
   `EVIDENCE IMMUTABLE`. A same-tenant digest edit still commits. A
   same-tenant `created_at` touch still commits. A delete of the
-  session account's own uncited row still removes it. That delete
-  checks `agent_accs_profile_evidence_idx` for a citing profile. The
-  index condition is `account_id` and `evidence_id`. It does not walk
-  the profile primary key and it does not walk
-  `agent_accs_profile_status_idx`. Truncate still
-  raises `APPROVED PROFILE IMMUTABLE`.
+  session account's own uncited row still removes it. That delete,
+  and a change of `evidence_id`, checks
+  `agent_accs_profile_evidence_idx` for a citing profile. The index
+  condition is `account_id` and `evidence_id`. It does not walk the
+  profile primary key and it does not walk
+  `agent_accs_profile_status_idx`. With `random_page_cost`,
+  `cpu_operator_cost`, `cpu_tuple_cost`, or `cpu_index_tuple_cost` at
+  `1.79769e+308` and sequential scans left on, the protect trigger's
+  `set_config` pins keep that check on the evidence index. A digest
+  edit does not pin. Truncate still raises `APPROVED PROFILE
+  IMMUTABLE`.
   A procedure insert does the same comparison before it checks delete,
   truncate, or a key change. A procedure update compares the old
   account and the new account before that same check. A planted
@@ -3204,7 +3259,16 @@ and every embedding, including a neighbor's, because those
 foreign-key checks do not apply row security. The pins keep the
 session check on `agent_accs_session_profile_idx` and the embedding
 check on `agent_accs_profile_embedding_pkey`. A same-tenant delete of
-an uncited draft still removes the row.
+an uncited draft still removes the row. Deleting an evidence row, or
+changing its `evidence_id`, asks `agent_accs_profile` which profiles
+cite that key. Without the eight `set_config` pins on that path,
+`random_page_cost` at `1.79769e+308` reads every profile, including a
+neighbor's, because the foreign-key check does not apply row
+security. Disabling sequential scans is not enough: the disabled
+sequential scan is still cheaper than the index scan at that page
+cost. The pins keep the check on `agent_accs_profile_evidence_idx`.
+A same-tenant delete of an uncited evidence row still removes it. A
+same-tenant `evidence_id` change of an uncited row still commits.
 
 The card table can grow with consumers. The publish path never walks
 it and never issues `COUNT` against it. The tenant-day gate is an
