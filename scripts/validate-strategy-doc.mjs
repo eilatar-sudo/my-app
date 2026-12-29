@@ -5862,6 +5862,124 @@ try {
     RESET random_page_cost;
   `);
 
+  const replacedHash = "b".repeat(32);
+  const storedHash = "a".repeat(32);
+  await database.exec(`
+    INSERT INTO agent_accs_profile (
+      account_id, profile_id, profile_version, status, definition_hash,
+      max_cards_per_day, budget_project_units, synopsis_steward_a,
+      synopsis_steward_b, procedure_ref, evidence_id, created_at, approved_at
+    ) VALUES (
+      101, '10000000-0000-0000-0000-000000000229', 1, 'DRAFT', '${storedHash}',
+      100, 10, 'principal:accs-a', 'principal:accs-b',
+      'procedure:fold-admitted-count-card-day',
+      '30000000-0000-0000-0000-000000000001',
+      TIMESTAMPTZ '2026-10-26 00:00:00+00', NULL
+    );
+    DELETE FROM agent_accs_profile
+    WHERE account_id = 101
+      AND profile_id = '10000000-0000-0000-0000-000000000229';
+    INSERT INTO agent_accs_profile (
+      account_id, profile_id, profile_version, status, definition_hash,
+      max_cards_per_day, budget_project_units, synopsis_steward_a,
+      synopsis_steward_b, procedure_ref, evidence_id, created_at, approved_at
+    ) VALUES (
+      101, '10000000-0000-0000-0000-000000000229', 1, 'DRAFT', '${replacedHash}',
+      100, 10, 'principal:accs-a', 'principal:accs-b',
+      'procedure:fold-admitted-count-card-day',
+      '30000000-0000-0000-0000-000000000001',
+      TIMESTAMPTZ '2026-10-26 00:00:00+00', NULL
+    );
+  `);
+  await expectRejection(
+    `SELECT approve_agent_accs_profile(
+       101, '10000000-0000-0000-0000-000000000229', 1, '${storedHash}'
+     )`,
+    "DEFINITION HASH REJECTED",
+  );
+  const replacedDraft = await database.query(`
+    SELECT status::text AS status, definition_hash
+    FROM agent_accs_profile
+    WHERE account_id = 101
+      AND profile_id = '10000000-0000-0000-0000-000000000229'
+  `);
+  await database.exec(`
+    SELECT approve_agent_accs_profile(
+      101, '10000000-0000-0000-0000-000000000229', 1, '${replacedHash}'
+    );
+  `);
+  const approvedReplacement = await database.query(`
+    SELECT status::text AS status, definition_hash
+    FROM agent_accs_profile
+    WHERE account_id = 101
+      AND profile_id = '10000000-0000-0000-0000-000000000229'
+  `);
+  const approveDef = await database.query(`
+    SELECT pg_get_functiondef('public.approve_agent_accs_profile(bigint,uuid,integer,text)'::regprocedure) AS def
+  `);
+  const approveSource = String(approveDef.rows[0]?.def ?? "");
+  await database.exec(`
+    INSERT INTO agent_accs_profile (
+      account_id, profile_id, profile_version, status, definition_hash,
+      max_cards_per_day, budget_project_units, synopsis_steward_a,
+      synopsis_steward_b, procedure_ref, evidence_id, created_at, approved_at
+    )
+    SELECT 101, gen_random_uuid(), 1, 'DRAFT', '${storedHash}',
+      100, 10, 'principal:accs-a', 'principal:accs-b',
+      'procedure:fold-admitted-count-card-day',
+      '30000000-0000-0000-0000-000000000001',
+      TIMESTAMPTZ '2026-10-26 00:00:00+00', NULL
+    FROM generate_series(1, 2000);
+    SET enable_seqscan = off;
+    SET enable_indexscan = on;
+    SET enable_bitmapscan = on;
+    SET enable_indexonlyscan = on;
+    SET random_page_cost = 4;
+    SET cpu_operator_cost = 0.0025;
+    SET cpu_index_tuple_cost = 0.005;
+    SET cpu_tuple_cost = 0.01;
+    SET seq_page_cost = 0;
+    ANALYZE agent_accs_profile;
+  `);
+  const approveLockPlan = await database.query(`
+    EXPLAIN
+    SELECT *
+    FROM agent_accs_profile
+    WHERE account_id = 101
+      AND profile_id = '10000000-0000-0000-0000-000000000229'::uuid
+      AND profile_version = 1
+    FOR UPDATE
+  `);
+  const approveWritePlan = await database.query(`
+    EXPLAIN
+    UPDATE agent_accs_profile
+    SET status = 'APPROVED', approved_at = pg_catalog.clock_timestamp()
+    WHERE account_id = 101
+      AND profile_id = '10000000-0000-0000-0000-000000000229'::uuid
+      AND profile_version = 1
+  `);
+  const approvePlanText = [...approveLockPlan.rows, ...approveWritePlan.rows]
+    .map((row) => row["QUERY PLAN"])
+    .join("\n");
+  assert(
+    replacedDraft.rows[0]?.status === "DRAFT" &&
+      replacedDraft.rows[0]?.definition_hash === replacedHash &&
+      approvedReplacement.rows[0]?.status === "APPROVED" &&
+      approvedReplacement.rows[0]?.definition_hash === replacedHash &&
+      approveSource.includes("FOR UPDATE") &&
+      approveSource.includes(
+        "definition_hash IS DISTINCT FROM p_definition_hash",
+      ) &&
+      approvePlanText.includes("agent_accs_profile_pkey") &&
+      !approvePlanText.includes("agent_accs_profile_status_idx") &&
+      !approvePlanText.includes("Seq Scan"),
+    `approve wrote a replaced hash or left the primary key: ${JSON.stringify({
+      replaced: replacedDraft.rows[0],
+      approved: approvedReplacement.rows[0],
+      plan: approvePlanText,
+    })}`,
+  );
+
   console.log(
     `status ok (${sectionCount} sections, ${typeScriptBlocks.length} TypeScript blocks, GraphQL ${queryNames.length} queries / ${mutationNames.length} mutations, ${tableCount} tables, ${indexCount} indexes, ${rejectionChecks} rejection checks)`,
   );

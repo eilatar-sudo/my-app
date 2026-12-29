@@ -208,8 +208,16 @@ profile, a card, or a board. A neighbor-authored draft approval, an
 error. A key change on that foreign row returns `TENANT SCOPE
 REJECTED`, not `APPROVED PROFILE IMMUTABLE`. A same-tenant direct
 `DRAFT` to `APPROVED` update still commits, including a definition
-hash rewrite. A same-tenant `approved_at` touch still commits. A
-same-tenant `created_at` touch still commits. A same-tenant revoke
+hash rewrite. Reviewed 2026-12-29 without a version bump.
+`approve_agent_accs_profile` locks the profile primary key, then
+approves that row only when it is still `DRAFT` and the stored
+`definition_hash` is still the argument. A replacement draft cannot
+commit while that lock is held. A replacement that commits first stays
+`DRAFT`, and the call is `DEFINITION HASH REJECTED`. The read and the
+write are that primary key. They do not walk
+`agent_accs_profile_status_idx` and they do not scan a board. The
+direct update is unchanged. A same-tenant `approved_at` touch still
+commits. A same-tenant `created_at` touch still commits. A same-tenant revoke
 still commits. Delete of a draft on the session account still removes
 it. Delete of another account's approved profile stays `APPROVED
 PROFILE IMMUTABLE`. Truncate stays `APPROVED PROFILE IMMUTABLE`.
@@ -502,8 +510,16 @@ profile, a card, or a board. A neighbor-authored draft approval, an
 error. A key change on that foreign row returns `TENANT SCOPE
 REJECTED`, not `APPROVED PROFILE IMMUTABLE`. A same-tenant direct
 `DRAFT` to `APPROVED` update still commits, including a definition
-hash rewrite. A same-tenant `approved_at` touch still commits. A
-same-tenant `created_at` touch still commits. A same-tenant revoke
+hash rewrite. Reviewed 2026-12-29 without a version bump.
+`approve_agent_accs_profile` locks the profile primary key, then
+approves that row only when it is still `DRAFT` and the stored
+`definition_hash` is still the argument. A replacement draft cannot
+commit while that lock is held. A replacement that commits first stays
+`DRAFT`, and the call is `DEFINITION HASH REJECTED`. The read and the
+write are that primary key. They do not walk
+`agent_accs_profile_status_idx` and they do not scan a board. The
+direct update is unchanged. A same-tenant `approved_at` touch still
+commits. A same-tenant `created_at` touch still commits. A same-tenant revoke
 still commits. Delete of a draft on the session account still removes
 it. Delete of another account's approved profile stays `APPROVED
 PROFILE IMMUTABLE`. Truncate stays `APPROVED PROFILE IMMUTABLE`.
@@ -1920,8 +1936,11 @@ BEGIN
   FROM public.agent_accs_profile
   WHERE account_id = p_account_id
     AND profile_id = p_profile_id
-    AND profile_version = p_profile_version;
-  IF NOT FOUND OR v_profile.status <> 'DRAFT' OR v_profile.definition_hash IS DISTINCT FROM p_definition_hash THEN
+    AND profile_version = p_profile_version
+  FOR UPDATE;
+  IF NOT FOUND
+     OR v_profile.status <> 'DRAFT'
+     OR v_profile.definition_hash IS DISTINCT FROM p_definition_hash THEN
     RAISE EXCEPTION 'DEFINITION HASH REJECTED';
   END IF;
   UPDATE public.agent_accs_profile
@@ -3392,6 +3411,7 @@ digest still matches, including `published_at` and the copied
 | Profile insert whose account disagrees with the session | `TENANT SCOPE REJECTED` |
 | Profile update whose old account disagrees with the session, including a key change, an approved_at touch, a created_at touch, or a revoke | `TENANT SCOPE REJECTED` |
 | Draft approval whose new account disagrees with the session | `TENANT SCOPE REJECTED` |
+| Approve call whose stored draft was replaced with another hash | `DEFINITION HASH REJECTED` |
 | Session insert whose account disagrees with the session | `TENANT SCOPE REJECTED` |
 | Session update whose old or new account disagrees with the session, including a budget rewrite, a status change, a created_at touch, or a key change | `TENANT SCOPE REJECTED` |
 | Session delete whose account disagrees with the session | `TENANT SCOPE REJECTED` |
@@ -3645,6 +3665,13 @@ lookup.
   session account still commits when the link is well-formed. Update,
   delete, and truncate stay `AUDIT CHAIN IMMUTABLE`.
 - Revoking a profile does not change its approved budget.
+- `approve_agent_accs_profile` locks the profile primary key, then
+  approves that row only when it is still `DRAFT` and its
+  `definition_hash` is still the argument. A replacement that commits
+  first stays `DRAFT` and the call is `DEFINITION HASH REJECTED`. The
+  read and the write are that primary key. A same-tenant direct
+  `DRAFT` to `APPROVED` update still commits, including a definition
+  hash rewrite.
 - A reader role under row-level security sees only its `account_id`.
 
 ## 21. Product decision
@@ -3872,6 +3899,14 @@ card still returns `ADMITTED`. The stored rollup stays admitted 2,
 refused 1, omitted 1. That read is the primary key. It does not scan
 a board. A same-tenant card insert on a day that is not `COMPLETE`
 still commits.
+Reviewed 2026-12-29: `approve_agent_accs_profile` locks the profile
+primary key before it compares the draft and the definition hash.
+A draft deleted and inserted again with another hash stays `DRAFT`.
+The call is `DEFINITION HASH REJECTED`. The read and the write are
+that primary key, not `agent_accs_profile_status_idx`. They do not
+scan a board. A same-tenant direct `DRAFT` to `APPROVED` hash rewrite
+still commits. A same-tenant card insert on a day that is not
+`COMPLETE` still commits.
 This contract does
 not add a table, a GraphQL field, or a plane to answer it. The engine
 remains deterministic, tenant scoped, and unwilling to scan a 1M-row
